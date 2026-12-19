@@ -19,24 +19,59 @@ BRANCH_COORDS = {
 @st.cache_data
 def load_regional_excel(file_or_path, sheet_name="Sheet1"):
     raw = pd.read_excel(file_or_path, sheet_name=sheet_name, header=None)
-    headers = [str(h).strip() for h in raw.iloc[0].tolist()]
+
+    # কোন সারিতে 'Branch Name' (বা 'Branch') আছে তা স্বয়ংক্রিয়ভাবে খুঁজে বের করা
+    header_row_idx = None
+    for idx in range(min(15, len(raw))):  # প্রথম ১৫ সারির মধ্যে খুঁজবে
+        row_values = [str(v).strip().lower() for v in raw.iloc[idx].tolist()]
+        if "branch name" in row_values or "branch" in row_values:
+            header_row_idx = idx
+            break
+
+    # যদি না পাওয়া যায়, তবে এরর দেখিয়ে থামবে
+    if header_row_idx is None:
+        st.error(f"'{sheet_name}' শিটে 'Branch Name' হেডার পাওয়া যায়নি। প্রথম সারি: {raw.iloc[0].tolist()}")
+        st.stop()
+
+    # সঠিক হেডার ও ডেটা আলাদা করা
+    headers = [str(h).strip() for h in raw.iloc[header_row_idx].tolist()]
     rows = []
-    for r_idx in range(2, len(raw)):
-        branch = raw.iloc[r_idx, 0]
-        if pd.isna(branch) or str(branch).strip() == "":
+    for r_idx in range(header_row_idx + 1, len(raw)):
+        first_val = raw.iloc[r_idx, 0]
+        if pd.isna(first_val) or str(first_val).strip() == "":
             continue
+        # সাব-হেডার সারি (যেমন 'November 01-30') বাদ দেওয়ার জন্য চেক
+        row_text = " ".join(str(v) for v in raw.iloc[r_idx].tolist() if pd.notna(v)).lower()
+        if "november" in row_text and len(raw.iloc[r_idx].dropna()) <= 2:
+            continue
+
         row = {}
         for c_idx, col in enumerate(headers):
             val = raw.iloc[r_idx, c_idx]
-            row[col] = str(val).strip() if col == "Branch Name" else pd.to_numeric(val, errors="coerce")
+            if col.lower() in ["branch name", "branch"]:
+                row["Branch Name"] = str(val).strip()
+            else:
+                row[col] = pd.to_numeric(val, errors="coerce")
         rows.append(row)
+
     df = pd.DataFrame(rows)
+
+    # যদি 'Branch Name' না থাকে কিন্তু 'Branch' থাকে, তা রিনেম করা
+    if "Branch Name" not in df.columns and "Branch" in df.columns:
+        df = df.rename(columns={"Branch": "Branch Name"})
+
+    # প্রয়োজনীয় কলাম না থাকলে 0 দিয়ে ডিফল্ট তৈরি
+    for col in ["Member", "Savings", "Outstanding", "Borrower", "Over Due", "Total Due", "Due Net", "Due Collection", "OTR", "PAR"]:
+        if col not in df.columns:
+            df[col] = 0.0
+        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
+
     df["lat"] = df["Branch Name"].map(lambda x: BRANCH_COORDS.get(x, (22.3569, 91.7832))[0])
     df["lon"] = df["Branch Name"].map(lambda x: BRANCH_COORDS.get(x, (22.3569, 91.7832))[1])
-    df["Risk_Score"] = (df["PAR"].fillna(0) * 0.6 + (100.0 - df["OTR"].fillna(100)) * 0.4).round(2)
-    df["Pred_Cons"] = (df["Due Net"].fillna(0) * (df["OTR"].fillna(0) / 100.0) * 0.90).round(0)
-    df["Pred_Base"] = (df["Due Net"].fillna(0) * (df["OTR"].fillna(0) / 100.0)).round(0)
-    df["Pred_Opt"]  = (df["Due Net"].fillna(0) * (df["OTR"].fillna(0) / 100.0) * 1.10).round(0)
+    df["Risk_Score"] = (df["PAR"] * 0.6 + (100.0 - df["OTR"]) * 0.4).round(2)
+    df["Pred_Cons"] = (df["Due Net"] * (df["OTR"] / 100.0) * 0.90).round(0)
+    df["Pred_Base"] = (df["Due Net"] * (df["OTR"] / 100.0)).round(0)
+    df["Pred_Opt"]  = (df["Due Net"] * (df["OTR"] / 100.0) * 1.10).round(0)
     return df
 
 st.sidebar.header("⚙️ কন্ট্রোল ও ফিল্টার")

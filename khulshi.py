@@ -51,6 +51,22 @@ def fmt2(val) -> str:
     return f"{float(val):,.2f}"
 
 
+def flatten_columns(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = [
+            " ".join(
+                str(x).strip()
+                for x in col
+                if str(x).strip() and not str(x).startswith("Unnamed")
+            )
+            for col in df.columns
+        ]
+    else:
+        df.columns = [str(c).strip() for c in df.columns]
+    return df
+
+
 def find_col(df: pd.DataFrame, candidates: list[str]) -> str | None:
     norm_map = {re.sub(r"[^a-z0-9]", "", str(c).lower()): c for c in df.columns}
     for cand in candidates:
@@ -63,14 +79,36 @@ def find_col(df: pd.DataFrame, candidates: list[str]) -> str | None:
     return None
 
 
-def split_due_otr_par_from_line(line: str):
+def extract_due_otr_par_smart(line: str, nums: list[float]):
+    """
+    PDF লাইন থেকে Total Due Current, OTR Curr এবং PAR Curr আলাদা করে।
+    আগে শেষ ৩টি দশমিক সংখ্যা চেক করে; না মিললে সংখ্যার তালিকা থেকে অনুমান করে।
+    """
     m = re.search(
-        r"(?P<due>\d[\d,]*\.\d{2})\s+(?P<otr>\d{1,3}\.\d{2})\s+(?P<par>\d{1,3}\.\d{2})\s*$",
+        r"(?P<due>-?\d[\d,]*\.\d{2})\s+(?P<otr>\d{1,3}\.\d{2})\s+(?P<par>\d{1,3}\.\d{2})\s*$",
         line.strip(),
     )
-    if not m:
-        return np.nan, np.nan, np.nan, line
-    return to_num(m.group("due")), float(m.group("otr")), float(m.group("par")), line[: m.start()].strip()
+    if m:
+        return to_num(m.group("due")), float(m.group("otr")), float(m.group("par"))
+
+    decimals = [to_num(x) for x in re.findall(r"-?\d[\d,]*\.\d{2}", line)]
+    decimals = [x for x in decimals if not np.isnan(x)]
+
+    otr = np.nan
+    par = np.nan
+    due = np.nan
+
+    if len(decimals) >= 2 and 0 <= decimals[-1] <= 100 and 0 <= decimals[-2] <= 120:
+        par = decimals[-1]
+        otr = decimals[-2]
+        if len(decimals) >= 3:
+            due = decimals[-3]
+    elif len(nums) >= 3:
+        par = nums[-1] if 0 <= nums[-1] <= 100 else np.nan
+        otr = nums[-2] if 0 <= nums[-2] <= 120 else np.nan
+        due = nums[-3]
+
+    return due, otr, par
 
 
 def parse_sdi_pdf(file_bytes: bytes, file_name: str) -> tuple[dict, pd.DataFrame]:
@@ -97,9 +135,9 @@ def parse_sdi_pdf(file_bytes: bytes, file_name: str) -> tuple[dict, pd.DataFrame
             clean_name = re.sub(r"\s+", " ", name).strip(" -|")
             if not clean_name or re.fullmatch(r"[\d\W]+", clean_name):
                 continue
-            total_due_curr, otr, par, _ = split_due_otr_par_from_line(ln)
             nums = [to_num(x) for x in re.findall(r"-?\d[\d,]*\.\d{2}|-?\d+", rest)]
             nums = [x for x in nums if not np.isnan(x)]
+            total_due_curr, otr, par = extract_due_otr_par_smart(ln, nums)
             if np.isnan(otr) and len(nums) >= 2:
                 otr = nums[-2]
             if np.isnan(par) and len(nums) >= 1:
@@ -129,7 +167,7 @@ def parse_sdi_pdf(file_bytes: bytes, file_name: str) -> tuple[dict, pd.DataFrame
                 nums = [to_num(x) for x in re.findall(r"-?\d[\d,]*\.\d{2}|-?\d+", rest)]
                 nums = [x for x in nums if not np.isnan(x)]
                 if len(nums) >= 4:
-                    total_due_curr, otr, par, _ = split_due_otr_par_from_line(ln)
+                    total_due_curr, otr, par = extract_due_otr_par_smart(ln, nums)
                     fo_rows.append({
                         "Branch": branch_name,
                         "Period": period,
@@ -155,14 +193,14 @@ def read_tabular_dataframe(file_bytes: bytes, file_name: str) -> pd.DataFrame:
     head = file_bytes[:512].lstrip()
 
     if name_lower.endswith(".csv"):
-        return pd.read_csv(io.BytesIO(file_bytes))
+        return flatten_columns(pd.read_csv(io.BytesIO(file_bytes)))
     if name_lower.endswith(".tsv"):
-        return pd.read_csv(io.BytesIO(file_bytes), sep="\t")
+        return flatten_columns(pd.read_csv(io.BytesIO(file_bytes), sep="\t"))
 
     if file_bytes.startswith(b"PK"):
         try:
             xl = pd.ExcelFile(io.BytesIO(file_bytes), engine="openpyxl")
-            return xl.parse(xl.sheet_names[0])
+            return flatten_columns(xl.parse(xl.sheet_names[0]))
         except Exception as exc:
             st.error(f"`{file_name}` (.xlsx) পড়া যায়নি: {exc}")
             return pd.DataFrame()
@@ -170,7 +208,7 @@ def read_tabular_dataframe(file_bytes: bytes, file_name: str) -> pd.DataFrame:
     if file_bytes.startswith(b"\xd0\xcf\x11\xe0"):
         try:
             xl = pd.ExcelFile(io.BytesIO(file_bytes), engine="xlrd")
-            return xl.parse(xl.sheet_names[0])
+            return flatten_columns(xl.parse(xl.sheet_names[0]))
         except Exception as exc:
             st.warning(f"`{file_name}` পুরোনো .xls ফরম্যাটে আছে; fallback চেষ্টা করা হচ্ছে ({exc})")
 
@@ -178,11 +216,11 @@ def read_tabular_dataframe(file_bytes: bytes, file_name: str) -> pd.DataFrame:
         try:
             tables = pd.read_html(io.BytesIO(file_bytes))
             if tables:
-                return tables[0]
+                return flatten_columns(tables[0])
         except Exception:
             pass
         try:
-            return pd.read_xml(io.BytesIO(file_bytes))
+            return flatten_columns(pd.read_xml(io.BytesIO(file_bytes)))
         except Exception:
             pass
 
@@ -190,7 +228,7 @@ def read_tabular_dataframe(file_bytes: bytes, file_name: str) -> pd.DataFrame:
         try:
             sample = file_bytes[:4096].decode(enc, errors="ignore")
             if "\t" in sample or "," in sample or ";" in sample:
-                return pd.read_csv(io.BytesIO(file_bytes), sep=None, engine="python", encoding=enc)
+                return flatten_columns(pd.read_csv(io.BytesIO(file_bytes), sep=None, engine="python", encoding=enc))
         except Exception:
             continue
 
@@ -206,7 +244,7 @@ def parse_tabular_file(file_bytes: bytes, file_name: str) -> pd.DataFrame:
     header_idx = None
     for idx in range(min(12, len(df))):
         row_txt = " ".join(str(x).lower() for x in df.iloc[idx].tolist() if pd.notna(x))
-        if any(k in row_txt for k in ["field officer", "officer name", "member", "savings", "loan", "otr", "par"]):
+        if any(k in row_txt for k in ["field officer", "officer name", "member", "savings", "loan", "otr", "par", "due", "overdue"]):
             header_idx = idx
             break
     if header_idx is not None and header_idx > 0:
@@ -214,7 +252,7 @@ def parse_tabular_file(file_bytes: bytes, file_name: str) -> pd.DataFrame:
         df = df.iloc[header_idx + 1 :].copy()
         df.columns = new_cols
 
-    df.columns = [str(c).strip() for c in df.columns]
+    df = flatten_columns(df)
 
     col_branch = find_col(df, ["branch", "branchname", "branch name"])
     col_code = find_col(df, ["fieldofficercode", "focode", "fo code", "code", "pin"])
@@ -225,9 +263,12 @@ def parse_tabular_file(file_bytes: bytes, file_name: str) -> pd.DataFrame:
     col_sav_curr = find_col(df, ["savingscurr", "currsavings", "savingscurrent", "curr savings", "savings"])
     col_loan_prev = find_col(df, ["loanprev", "prevloan", "loanprevious", "prev loan"])
     col_loan_curr = find_col(df, ["loancurr", "outstandingcurrent", "loanoutstanding", "curr loan", "loan"])
-    col_due = find_col(df, ["totalduecurrent", "totaldue", "total due", "due amount", "overdue", "due"])
-    col_otr = find_col(df, ["otrcurr", "otr curr", "otr%", "otr"])
-    col_par = find_col(df, ["parcurr", "par curr", "par%", "par"])
+    col_due = find_col(df, [
+        "totalduecurrent", "totaldue", "total due", "duecurr", "due current",
+        "overdue", "od", "total overdue", "due amount", "due",
+    ])
+    col_otr = find_col(df, ["otrcurr", "otr curr", "otr%", "otr %", "ontimerecovery", "otr"])
+    col_par = find_col(df, ["parcurr", "par curr", "par%", "par %", "portfolioatrisk", "par"])
 
     out = pd.DataFrame({
         "Branch": df[col_branch].astype(str).str.strip() if col_branch else file_name,
@@ -403,9 +444,12 @@ if not frames:
 
 df_all = enrich_metrics(pd.concat(frames, ignore_index=True))
 
-with st.expander("🔎 পার্স হওয়া কলাম ও প্রথম ৩ সারি দেখুন"):
-    st.write("Columns:", list(df_all.columns))
-    st.dataframe(df_all.head(3), use_container_width=True)
+with st.expander("🛠️ কলাম যাচাই (Total Due / OTR / PAR ভুল আসলে এখান থেকে দেখুন)"):
+    st.write("ডিটেক্ট হওয়া কলাম:", list(df_all.columns))
+    st.dataframe(
+        df_all[["Branch", "FO_Code", "Field Officer Name", "Loan_Curr", "Total_Due_Curr", "OTR_Curr", "PAR_Curr"]].head(10),
+        use_container_width=True,
+    )
 
 # Dropdown Filters
 branches = sorted(df_all["Branch"].dropna().unique().tolist())

@@ -15,6 +15,9 @@ try:
 except Exception:
     HAS_GENAI = False
 
+# ---------------------------------------------------------------------------
+# Page Config
+# ---------------------------------------------------------------------------
 st.set_page_config(
     page_title="SDI Multi-Branch & Staff MoM Dashboard",
     layout="wide",
@@ -23,8 +26,19 @@ st.set_page_config(
 st.title("📊 SDI শাখা ও স্টাফভিত্তিক পূর্ববর্তী বনাম বর্তমান মাস তুলনা")
 
 
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+def _is_missing_scalar(val) -> bool:
+    if val is None:
+        return True
+    if isinstance(val, (float, np.floating)):
+        return bool(np.isnan(val))
+    return False
+
+
 def to_num(val) -> float:
-    if val is None or (isinstance(val, float) and np.isnan(val)):
+    if _is_missing_scalar(val):
         return np.nan
     s = str(val).strip()
     if not s or s in {"-", "—", "nan", "None", ""}:
@@ -45,6 +59,41 @@ def fmt2(val) -> str:
     return f"{float(val):,.2f}"
 
 
+def find_col(cols, cands: list[str]):
+    norm = {}
+    for c in cols:
+        if _is_missing_scalar(c):
+            continue
+        key = re.sub(r"[^a-z0-9]", "", str(c).lower())
+        if key and key not in norm:
+            norm[key] = c
+    for cand in cands:
+        k = re.sub(r"[^a-z0-9]", "", str(cand).lower())
+        if k in norm:
+            return norm[k]
+    for k, orig in norm.items():
+        if any(re.sub(r"[^a-z0-9]", "", str(cand).lower()) in k for cand in cands):
+            return orig
+    return None
+
+
+def _safe_growth(curr: pd.Series, prev: pd.Series) -> pd.Series:
+    curr_num = pd.to_numeric(curr, errors="coerce")
+    prev_num = pd.to_numeric(prev, errors="coerce")
+    mask = prev_num.notna() & (prev_num > 0) & curr_num.notna()
+    out = pd.Series(np.nan, index=curr_num.index, dtype="float64")
+    out.loc[mask] = ((curr_num.loc[mask] - prev_num.loc[mask]) / prev_num.loc[mask]) * 100.0
+    return out.round(2)
+
+
+def _row_text_lower(values) -> str:
+    parts = []
+    for x in values:
+        if not _is_missing_scalar(x) and pd.notna(x):
+            parts.append(str(x).strip().lower())
+    return " ".join(parts)
+
+
 def extract_due_otr_par_smart(line: str, nums: list[float]):
     m = re.search(
         r"(?P<due>-?\d[\d,]*\.\d{2})\s+(?P<otr>\d{1,3}\.\d{2})\s+(?P<par>\d{1,3}\.\d{2})\s*$",
@@ -62,13 +111,11 @@ def extract_due_otr_par_smart(line: str, nums: list[float]):
 
 
 def _detect_due_total_cols(df: pd.DataFrame) -> tuple[int, int]:
-    r0 = pd.Series(df.iloc[0].tolist()).ffill().astype(str).str.strip().str.lower().tolist()
+    r0 = pd.Series(df.iloc[0].tolist()).ffill().map(lambda x: "" if _is_missing_scalar(x) else str(x).strip().lower()).tolist()
     r1 = (
         pd.Series(df.iloc[min(1, len(df) - 1)].tolist())
         .ffill()
-        .astype(str)
-        .str.strip()
-        .str.lower()
+        .map(lambda x: "" if _is_missing_scalar(x) else str(x).strip().lower())
         .tolist()
     )
 
@@ -88,19 +135,22 @@ def _detect_due_total_cols(df: pd.DataFrame) -> tuple[int, int]:
     return due_prev_col, due_curr_col
 
 
+# ---------------------------------------------------------------------------
+# Sheet Extractors & Parsers (Cached)
+# ---------------------------------------------------------------------------
 def _extract_matrix_from_sheet(raw_df: pd.DataFrame, branch_label: str) -> pd.DataFrame:
     if raw_df.shape[0] < 3 or raw_df.shape[1] < 6:
         return pd.DataFrame()
 
     header_end = 2
     for i in range(min(8, len(raw_df))):
-        row_low = " ".join(str(x).strip().lower() for x in raw_df.iloc[i].tolist() if pd.notna(x))
+        row_low = _row_text_lower(raw_df.iloc[i].tolist())
         if ("prev" in row_low or "previous" in row_low) and ("curr" in row_low or "current" in row_low):
             header_end = i
 
     data_start = header_end + 1
     if data_start < len(raw_df):
-        sub_vals = [str(x).strip() for x in raw_df.iloc[data_start].tolist() if pd.notna(x)]
+        sub_vals = [str(x).strip() for x in raw_df.iloc[data_start].tolist() if not _is_missing_scalar(x) and pd.notna(x)]
         if sub_vals and all(v.isdigit() for v in sub_vals[: min(5, len(sub_vals))]):
             data_start += 1
 
@@ -112,7 +162,7 @@ def _extract_matrix_from_sheet(raw_df: pd.DataFrame, branch_label: str) -> pd.Da
     for idx in range(data_start, len(raw_df)):
         row = raw_df.iloc[idx]
         name_raw = row.iloc[0]
-        if pd.isna(name_raw):
+        if _is_missing_scalar(name_raw) or pd.isna(name_raw):
             continue
         name = str(name_raw).strip()
         if not name or name.lower() in {"total", "grand total", "changes", "branch total", "nan", "*1", "*2"}:
@@ -133,7 +183,7 @@ def _extract_matrix_from_sheet(raw_df: pd.DataFrame, branch_label: str) -> pd.Da
             continue
 
         rows.append({
-            "Branch": branch_label,
+            "Branch": str(branch_label),
             "Period": "Prev vs Curr",
             "Field Officer Name": name,
             "Member_Prev": mem_prev,
@@ -156,37 +206,29 @@ def _extract_flat_from_sheet(raw_df: pd.DataFrame, branch_label: str) -> pd.Data
 
     header_idx = 0
     for i in range(min(10, len(raw_df))):
-        row_txt = " ".join(str(x).lower() for x in raw_df.iloc[i].tolist() if pd.notna(x))
+        row_txt = _row_text_lower(raw_df.iloc[i].tolist())
         if any(k in row_txt for k in ["officer", "name", "member", "savings", "loan", "otr", "par", "due"]):
             header_idx = i
             break
 
-    header_row = [str(x).strip() for x in raw_df.iloc[header_idx].tolist()]
+    header_row = [
+        f"col_{i}" if _is_missing_scalar(x) or pd.isna(x) or not str(x).strip() else str(x).strip()
+        for i, x in enumerate(raw_df.iloc[header_idx].tolist())
+    ]
     df = raw_df.iloc[header_idx + 1 :].copy()
     if df.empty:
         return pd.DataFrame()
     df.columns = header_row
 
-    def find_col(cols, cands):
-        norm = {re.sub(r"[^a-z0-9]", "", str(c).lower()): c for c in cols}
-        for cand in cands:
-            k = re.sub(r"[^a-z0-9]", "", cand.lower())
-            if k in norm:
-                return norm[k]
-        for k, orig in norm.items():
-            if any(re.sub(r"[^a-z0-9]", "", cand.lower()) in k for cand in cands):
-                return orig
-        return None
-
-    def col_or_nan(col_name: str | None, numeric: bool = False):
+    def col_or_series(col_name, numeric: bool = False):
         if col_name is None or col_name not in df.columns:
             return (
-                pd.Series([np.nan] * len(df), index=df.index)
+                pd.Series(np.nan, index=df.index, dtype="float64")
                 if numeric
-                else pd.Series(["Unknown"] * len(df), index=df.index)
+                else pd.Series("Unknown", index=df.index, dtype="object")
             )
         s = df[col_name]
-        return s.map(to_num) if numeric else s.astype(str).str.strip()
+        return s.map(to_num) if numeric else s.map(lambda x: "Unknown" if _is_missing_scalar(x) or pd.isna(x) else str(x).strip())
 
     c_name = find_col(df.columns, ["fieldofficername", "officername", "staffname", "name"])
     c_mp = find_col(df.columns, ["memberprev", "prevmember", "prev"])
@@ -201,23 +243,22 @@ def _extract_flat_from_sheet(raw_df: pd.DataFrame, branch_label: str) -> pd.Data
     c_par = find_col(df.columns, ["parcurr", "par"])
 
     out = pd.DataFrame({
-        "Branch": pd.Series([branch_label] * len(df), index=df.index),
-        "Period": pd.Series(["Uploaded Tabular"] * len(df), index=df.index),
-        "Field Officer Name": col_or_nan(c_name, numeric=False),
-        "Member_Prev": col_or_nan(c_mp, numeric=True),
-        "Member_Curr": col_or_nan(c_mc, numeric=True),
-        "Savings_Prev": col_or_nan(c_sp, numeric=True),
-        "Savings_Curr": col_or_nan(c_sc, numeric=True),
-        "Loan_Prev": col_or_nan(c_lp, numeric=True),
-        "Loan_Curr": col_or_nan(c_lc, numeric=True),
-        "Due_Prev_Total": col_or_nan(c_dp, numeric=True),
-        "Total_Due_Curr": col_or_nan(c_dc, numeric=True),
-        "OTR_Curr": col_or_nan(c_otr, numeric=True),
-        "PAR_Curr": col_or_nan(c_par, numeric=True),
+        "Branch": pd.Series(str(branch_label), index=df.index, dtype="object"),
+        "Period": pd.Series("Uploaded Tabular", index=df.index, dtype="object"),
+        "Field Officer Name": col_or_series(c_name, numeric=False),
+        "Member_Prev": col_or_series(c_mp, numeric=True),
+        "Member_Curr": col_or_series(c_mc, numeric=True),
+        "Savings_Prev": col_or_series(c_sp, numeric=True),
+        "Savings_Curr": col_or_series(c_sc, numeric=True),
+        "Loan_Prev": col_or_series(c_lp, numeric=True),
+        "Loan_Curr": col_or_series(c_lc, numeric=True),
+        "Due_Prev_Total": col_or_series(c_dp, numeric=True),
+        "Total_Due_Curr": col_or_series(c_dc, numeric=True),
+        "OTR_Curr": col_or_series(c_otr, numeric=True),
+        "PAR_Curr": col_or_series(c_par, numeric=True),
     })
     num_cols = ["Member_Prev", "Member_Curr", "Savings_Prev", "Savings_Curr", "Loan_Prev", "Loan_Curr", "Total_Due_Curr"]
-    out = out[out[num_cols].notna().any(axis=1)].copy()
-    return out
+    return out[out[num_cols].notna().any(axis=1)].copy()
 
 
 @st.cache_data(show_spinner=False)
@@ -249,7 +290,7 @@ def parse_sdi_pdf_cached(file_bytes: bytes, file_name: str) -> tuple[pd.DataFram
         nums = [x for x in nums if not np.isnan(x)]
         total_due_curr, otr, par = extract_due_otr_par_smart(ln, nums)
         fo_rows.append({
-            "Branch": branch_name,
+            "Branch": str(branch_name),
             "Period": period,
             "Field Officer Name": clean_name,
             "Member_Prev": float(mem_prev),
@@ -329,15 +370,21 @@ def parse_tabular_cached(file_bytes: bytes, file_name: str) -> tuple[pd.DataFram
     return pd.concat(collected, ignore_index=True), "\n".join(preview_lines)
 
 
+# ---------------------------------------------------------------------------
+# Metrics, Styling & Summary
+# ---------------------------------------------------------------------------
 def enrich_metrics(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
+    df["Branch"] = df["Branch"].map(lambda x: "Unknown" if _is_missing_scalar(x) or pd.isna(x) else str(x).strip())
+    df["Field Officer Name"] = df["Field Officer Name"].map(
+        lambda x: "Unknown" if _is_missing_scalar(x) or pd.isna(x) else str(x).strip()
+    )
+    for c in ["Member_Prev", "Member_Curr", "Savings_Prev", "Savings_Curr", "Loan_Prev", "Loan_Curr", "Due_Prev_Total", "Total_Due_Curr", "OTR_Curr", "PAR_Curr"]:
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+
     df["Member_Diff"] = df["Member_Curr"] - df["Member_Prev"]
     df["Savings_Diff"] = (df["Savings_Curr"] - df["Savings_Prev"]).round(2)
-    df["Savings_Growth_%"] = np.where(
-        df["Savings_Prev"] > 0,
-        ((df["Savings_Curr"] - df["Savings_Prev"]) / df["Savings_Prev"]) * 100,
-        np.nan,
-    ).round(2)
+    df["Savings_Growth_%"] = _safe_growth(df["Savings_Curr"], df["Savings_Prev"])
     df["Loan_Diff"] = (df["Loan_Curr"] - df["Loan_Prev"]).round(2)
     df["Due_Diff"] = (df["Total_Due_Curr"] - df["Due_Prev_Total"]).round(2)
     df["OTR_Gap_pp"] = (df["OTR_Curr"] - 100.0).round(2)
@@ -399,6 +446,9 @@ def build_rule_based_summary(selected_branch: str, selected_staff_name: str, df_
     ])
 
 
+# ---------------------------------------------------------------------------
+# Upload & Parsing
+# ---------------------------------------------------------------------------
 uploaded_files = st.file_uploader(
     "এক বা একাধিক PDF / Excel / CSV ফাইল আপলোড করুন",
     type=["pdf", "xlsx", "xls", "csv", "tsv"],
@@ -434,6 +484,9 @@ if not frames:
 
 df_all = enrich_metrics(pd.concat(frames, ignore_index=True))
 
+# ---------------------------------------------------------------------------
+# Filters
+# ---------------------------------------------------------------------------
 branches = sorted(df_all["Branch"].dropna().unique().tolist())
 f1, f2 = st.columns(2)
 selected_branch = f1.selectbox("শাখা নির্বাচন করুন (Branch)", ["সব শাখা (All Branches)"] + branches)
@@ -445,6 +498,9 @@ selected_staff_name = f2.selectbox("Field Officer Name নির্বাচন 
 df_view = df_branch.copy() if selected_staff_name == "সব স্টাফ (All Staff)" else df_branch[df_branch["Field Officer Name"] == selected_staff_name].copy()
 scope_title = f"{selected_branch} — {selected_staff_name}"
 
+# ---------------------------------------------------------------------------
+# 1. Summary Table
+# ---------------------------------------------------------------------------
 mem_prev, mem_curr = df_view["Member_Prev"].sum(), df_view["Member_Curr"].sum()
 sav_prev, sav_curr = df_view["Savings_Prev"].sum(), df_view["Savings_Curr"].sum()
 loan_prev, loan_curr = df_view["Loan_Prev"].sum(), df_view["Loan_Curr"].sum()
@@ -473,6 +529,9 @@ st.dataframe(
     },
 )
 
+# ---------------------------------------------------------------------------
+# 2. Staff Breakdown Table
+# ---------------------------------------------------------------------------
 st.markdown("### ২. Field Officer Name অনুযায়ী বিস্তারিত তুলনা")
 cols_show = [
     "Branch", "Field Officer Name",
@@ -488,6 +547,9 @@ st.dataframe(
     column_config={c: st.column_config.NumberColumn(c, format="%.2f") for c in cols_show if c not in {"Branch", "Field Officer Name", "Action_Plan"}},
 )
 
+# ---------------------------------------------------------------------------
+# 3. ML Risk Prediction
+# ---------------------------------------------------------------------------
 st.markdown("### ৩. Scikit-learn — ঝুঁকি পূর্বাভাস")
 feat_cols = ["Member_Curr", "Savings_Curr", "Loan_Curr", "Total_Due_Curr", "OTR_Curr", "PAR_Curr"]
 ml_data = df_branch[feat_cols].dropna()
@@ -500,6 +562,9 @@ if len(ml_data) >= 4:
         pred_df = pred_df[pred_df["Field Officer Name"] == selected_staff_name]
     st.dataframe(pred_df.sort_values("Stress_Index", ascending=False), use_container_width=True)
 
+# ---------------------------------------------------------------------------
+# 4. Summary & Gemini
+# ---------------------------------------------------------------------------
 st.markdown("### ৪. ঘাটতির করণীয় ও ভবিষ্যৎ পরিকল্পনা সামারি")
 st.markdown(build_rule_based_summary(selected_branch, selected_staff_name, df_branch, df_view))
 
@@ -514,6 +579,9 @@ if st.button("Gemini দিয়ে আরও বিস্তারিত স�
     )
     st.markdown(client.models.generate_content(model="gemini-2.5-flash", contents=prompt).text)
 
+# ---------------------------------------------------------------------------
+# 5. Excel Export
+# ---------------------------------------------------------------------------
 out_buf = io.BytesIO()
 with pd.ExcelWriter(out_buf, engine="openpyxl") as writer:
     summary_comp.to_excel(writer, sheet_name="Summary_Comparison", index=False)

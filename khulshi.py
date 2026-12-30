@@ -11,7 +11,7 @@ from sklearn.linear_model import Ridge
 from sklearn.neighbors import LocalOutlierFactor
 from sklearn.preprocessing import StandardScaler
 
-st.set_page_config(page_title="Khulshi Periodical Progress Dashboard", layout="wide")
+st.set_page_config(page_title="Khulshi Periodical Progress AI Dashboard", layout="wide")
 
 DEFAULT_BRANCH = "Khulshi Branch"
 
@@ -288,10 +288,29 @@ def compute_comparison(df: pd.DataFrame) -> pd.DataFrame:
     return d
 
 
+def has_meaningful_data(comp: pd.DataFrame) -> bool:
+    return float(comp[NUMERIC_COLS].to_numpy().sum()) != 0.0
+
+
 def run_ml_suite(comp: pd.DataFrame) -> pd.DataFrame:
     res = comp[["FO_Code", "FO_Name", "OTR_Curr", "PAR_Curr", "Due_Curr", "Loan_Diff", "Savings_Diff"]].copy()
     n = len(res)
-    if n >= 2 and float(comp[NUMERIC_COLS].to_numpy().sum()) != 0.0:
+
+    # 0-100 Risk Score (rule-weighted + normalized)
+    par_risk = np.clip(comp["PAR_Curr"] * 2.5, 0, 45)
+    otr_risk = np.clip((100.0 - comp["OTR_Curr"]) * 1.5, 0, 30)
+    due_risk = np.where(comp["Due_Diff"] > 0, 15.0, 0.0)
+    drop_risk = np.where((comp["Member_Diff"] < 0) & (comp["Borrower_Diff"] < 0), 10.0, 0.0)
+    res["Risk_Score_0_100"] = np.clip(par_risk + otr_risk + due_risk + drop_risk, 0, 100).round(2)
+
+    # Dropout / Borrower contraction alert
+    res["Dropout_Alert"] = np.where(
+        (comp["Member_Diff"] < 0) & (comp["Borrower_Diff"] < 0),
+        "সদস্য ও ঋণী উভয়ই কমেছে",
+        np.where(comp["Member_Diff"] < 0, "সদস্য কমেছে", "স্বাভাবিক"),
+    )
+
+    if n >= 2 and has_meaningful_data(comp):
         feats = res[["OTR_Curr", "PAR_Curr", "Due_Curr", "Loan_Diff", "Savings_Diff"]].values
         X_scaled = StandardScaler().fit_transform(feats)
 
@@ -319,15 +338,83 @@ def run_ml_suite(comp: pd.DataFrame) -> pd.DataFrame:
     return res
 
 
+def run_consistency_audit(comp: pd.DataFrame) -> list[str]:
+    if not has_meaningful_data(comp):
+        return ["কোনো ডেটা নেই; অডিট চালানোর জন্য ফাইল আপলোড করুন বা ম্যানুয়ালি মান বসান।"]
+
+    findings = []
+    for _, r in comp.iterrows():
+        label = r["FO_Name"] or r["FO_Code"] or "অজ্ঞাত FO"
+        if r["Loan_Diff"] > 0 and r["Savings_Diff"] < 0:
+            findings.append(f"⚠️ **{label}**: ঋণস্থিতি বেড়েছে (`{r['Loan_Diff']:+.2f}`), কিন্তু সঞ্চয় কমেছে (`{r['Savings_Diff']:+.2f}`)।")
+        if r["OTR_Curr"] >= 95 and r["Due_Diff"] > 0:
+            findings.append(f"⚠️ **{label}**: OTR উচ্চ (`{r['OTR_Curr']:.2f}%`), তবুও বকেয়া বেড়েছে (`{r['Due_Diff']:+.2f}`) — এক্সপায়ার্ড/ওভারডিউ হিসাব যাচাই করুন।")
+        if r["PAR_Curr"] > 25:
+            findings.append(f"🚨 **{label}**: PAR অত্যন্ত বেশি (`{r['PAR_Curr']:.2f}%`) — জরুরি ফিল্ড ভিজিট প্রয়োজন।")
+    return findings or ["✅ কোনো বড় অসঙ্গতি ধরা পড়েনি।"]
+
+
+def build_whatsapp_summary(branch_name: str, comp: pd.DataFrame, ml_df: pd.DataFrame) -> str:
+    if not has_meaningful_data(comp):
+        return f"*{branch_name}*\nকোনো ডেটা যুক্ত করা হয়নি।"
+
+    m_prev, m_curr = comp["Member_Prev"].sum(), comp["Member_Curr"].sum()
+    b_prev, b_curr = comp["Borrower_Prev"].sum(), comp["Borrower_Curr"].sum()
+    s_prev, s_curr = comp["Savings_Prev"].sum(), comp["Savings_Curr"].sum()
+    l_prev, l_curr = comp["Loan_Prev"].sum(), comp["Loan_Curr"].sum()
+    d_prev, d_curr = comp["Due_Prev"].sum(), comp["Due_Curr"].sum()
+    avg_otr = comp["OTR_Curr"].mean()
+    avg_par = comp["PAR_Curr"].mean()
+    top_risk = ml_df.sort_values("Risk_Score_0_100", ascending=False).head(2)
+
+    risk_lines = [
+        f"• {row['FO_Name'] or row['FO_Code']}: Risk {row['Risk_Score_0_100']:.2f}/100 ({row['Anomaly_Status']})"
+        for _, row in top_risk.iterrows()
+    ]
+    return (
+        f"📊 *{branch_name} — Periodical Progress*\n"
+        f"• সদস্য: {m_curr:.0f} ({m_curr - m_prev:+.0f})\n"
+        f"• ঋণী: {b_curr:.0f} ({b_curr - b_prev:+.0f})\n"
+        f"• সঞ্চয়: {s_curr:,.2f} ({s_curr - s_prev:+,.2f})\n"
+        f"• ঋণস্থিতি: {l_curr:,.2f} ({l_curr - l_prev:+,.2f})\n"
+        f"• বকেয়া: {d_curr:,.2f} ({d_curr - d_prev:+,.2f})\n"
+        f"• গড় OTR: {avg_otr:.2f}% | গড় PAR: {avg_par:.2f}%\n"
+        f"🎯 *ফোকাস FO:*\n" + "\n".join(risk_lines)
+    )
+
+
+def answer_sheet_question(question: str, comp: pd.DataFrame, ml_df: pd.DataFrame) -> str:
+    q = question.strip().lower()
+    if not q:
+        return "একটি প্রশ্ন লিখুন।"
+    if not has_meaningful_data(comp):
+        return "ড্যাশবোর্ডে এখনো কোনো ডেটা নেই।"
+
+    merged = comp.merge(ml_df[["FO_Code", "Risk_Score_0_100", "Projected_Next_OTR"]], on="FO_Code", how="left")
+    if any(k in q for k in ("বকেয়া", "due")):
+        row = merged.sort_values("Due_Diff", ascending=False).iloc[0]
+        return f"বকেয়ার পরিবর্তন সবচেয়ে বেশি **{row['FO_Name'] or row['FO_Code']}**-এর (`{row['Due_Diff']:+.2f}`, বর্তমান `{row['Due_Curr']:.2f}`)।"
+    if any(k in q for k in ("ঝুঁকি", "risk", "ভিজিট", "par")):
+        row = merged.sort_values("Risk_Score_0_100", ascending=False).iloc[0]
+        return f"সবচেয়ে বেশি ঝুঁকিতে আছেন **{row['FO_Name'] or row['FO_Code']}** (Risk Score: `{row['Risk_Score_0_100']:.2f}/100`, PAR: `{row['PAR_Curr']:.2f}%`)।"
+    if any(k in q for k in ("সঞ্চয়", "savings")):
+        row = merged.sort_values("Savings_Diff", ascending=False).iloc[0]
+        return f"সঞ্চয়ে সবচেয়ে বেশি প্রবৃদ্ধি **{row['FO_Name'] or row['FO_Code']}**-এর (`{row['Savings_Diff']:+.2f}`)।"
+    if any(k in q for k in ("otr", "পরের মাস", "প্রক্ষেপণ")):
+        row = merged.sort_values("Projected_Next_OTR", ascending=True).iloc[0]
+        return f"প্রক্ষেপিত পরবর্তী OTR সবচেয়ে কম **{row['FO_Name'] or row['FO_Code']}**-এর (`{row['Projected_Next_OTR']:.2f}%`)।"
+    return f"মোট সদস্য `{comp['Member_Curr'].sum():.0f}`, মোট বকেয়া `{comp['Due_Curr'].sum():.2f}`, গড় OTR `{comp['OTR_Curr'].mean():.2f}%`।"
+
+
 def generate_llm_advice(branch_name: str, comp: pd.DataFrame, ml_df: pd.DataFrame) -> str:
-    if float(comp[NUMERIC_COLS].to_numpy().sum()) == 0.0:
+    if not has_meaningful_data(comp):
         return "কোনো ফাইল আপলোড করা হয়নি বা সব সেল ফাঁকা আছে। ডেটা আপলোড করুন অথবা ম্যানুয়ালি টাইপ করুন।"
 
+    merged = comp.merge(ml_df[["FO_Code", "Risk_Score_0_100", "Anomaly_Status", "Projected_Next_OTR"]], on="FO_Code", how="left")
     lines = [
-        f"- {r['FO_Name']} ({r['FO_Code']}): Mem {r['Member_Diff']:+.2f} ({r['Member_Ach_%']:.2f}%), "
-        f"Due {r['Due_Diff']:+.2f} ({r['Due_Ach_%']:.2f}%), OTR {r['OTR_Curr']:.2f} vs {r['OTR_Prev']:.2f}, "
-        f"PAR {r['PAR_Curr']:.2f} vs {r['PAR_Prev']:.2f}"
-        for _, r in comp.iterrows()
+        f"- {r['FO_Name']} ({r['FO_Code']}): Risk {r['Risk_Score_0_100']:.2f}, Mem {r['Member_Diff']:+.2f} ({r['Member_Ach_%']:.2f}%), "
+        f"Due {r['Due_Diff']:+.2f} ({r['Due_Ach_%']:.2f}%), OTR {r['OTR_Curr']:.2f} (Proj {r['Projected_Next_OTR']:.2f}), PAR {r['PAR_Curr']:.2f}%"
+        for _, r in merged.iterrows()
     ]
     prompt_text = "\n".join(lines)
 
@@ -339,32 +426,31 @@ def generate_llm_advice(branch_name: str, comp: pd.DataFrame, ml_df: pd.DataFram
             resp = client.chat.completions.create(
                 model="gpt-4o-mini",
                 messages=[
-                    {"role": "system", "content": "আপনি একজন মাইক্রোক্রেডিট রিজিওনাল ম্যানেজার অ্যাসিস্ট্যান্ট। বাংলায় সংক্ষিপ্ত করণীয় দিন।"},
-                    {"role": "user", "content": f"ব্রাঞ্চ: {branch_name}\n{prompt_text}\nভবিষ্যতে কী করণীয় তা লিখুন।"},
+                    {"role": "system", "content": "আপনি একজন মাইক্রোক্রেডিট রিজিওনাল ম্যানেজার অ্যাসিস্ট্যান্ট। বাংলায় সংক্ষিপ্ত মিটিং ব্রিফ ও করণীয় দিন।"},
+                    {"role": "user", "content": f"ব্রাঞ্চ: {branch_name}\n{prompt_text}\nভবিষ্যতে কী করণীয় ও মিটিং ব্রিফ লিখুন।"},
                 ],
                 temperature=0.3,
             )
             return resp.choices[0].message.content
         except Exception as e:
-            prefix = f"(LLM কল ব্যর্থ: {e} — অটো-পরামর্শ দেখানো হলো)\n\n"
+            prefix = f"(LLM কল ব্যর্থ: {e} — ML + রুল পরামর্শ দেখানো হলো)\n\n"
     else:
         prefix = "(OPENAI_API_KEY সেট নেই — ML + রুল পরামর্শ দেখানো হলো)\n\n"
 
     out = [prefix]
-    for _, r in comp.iterrows():
-        status = ml_df.loc[ml_df["FO_Code"] == r["FO_Code"], "Anomaly_Status"].values[0]
-        if r["PAR_Curr"] >= 10 or r["OTR_Diff"] < -10 or status != "স্বাভাবিক":
+    for _, r in merged.iterrows():
+        if r["Risk_Score_0_100"] >= 40 or r["Anomaly_Status"] != "স্বাভাবিক":
             out.append(
-                f"* **{r['FO_Name']}**: OTR ব্যবধান `{r['OTR_Diff']:+.2f}`, PAR `{r['PAR_Curr']:.2f}%`, বকেয়া পরিবর্তন `{r['Due_Diff']:+.2f}` — "
-                f"ওভারডিউ ভিজিট, কিস্তি আদায় ও ক্লাস্টার-ভিত্তিক মনিটরিং জোরদার করুন।"
+                f"* **{r['FO_Name'] or r['FO_Code']}** (Risk `{r['Risk_Score_0_100']:.2f}`): PAR `{r['PAR_Curr']:.2f}%`, বকেয়া `{r['Due_Diff']:+.2f}` — "
+                f"ওভারডিউ ভিজিট, কিস্তি আদায় ও সাপ্তাহিক ফলো-আপ জোরদার করুন।"
             )
-        elif r["Due_Diff"] > 0:
+        elif r["Member_Diff"] < 0 and r["Borrower_Diff"] < 0:
             out.append(
-                f"* **{r['FO_Name']}**: বকেয়া বেড়েছে `{r['Due_Diff']:+.2f}` — বকেয়া কমানোর সাপ্তাহিক টার্গেট নির্ধারণ করুন।"
+                f"* **{r['FO_Name'] or r['FO_Code']}**: সদস্য ও ঋণী উভয়ই কমেছে — ড্রপআউট কারণ যাচাই করে গ্রুপ মিটিং করুন।"
             )
         else:
             out.append(
-                f"* **{r['FO_Name']}**: পারফরম্যান্স স্থিতিশীল — সঞ্চয় ও OTR ধরে রাখুন।"
+                f"* **{r['FO_Name'] or r['FO_Code']}**: পারফরম্যান্স স্থিতিশীল — সঞ্চয় ও OTR ধরে রাখুন।"
             )
     return "\n".join(out)
 
@@ -489,39 +575,6 @@ if save_clicked:
     st.success("ম্যানুয়াল পরিবর্তন সেভ হয়েছে।")
     st.rerun()
 
-# --- Quick Cell Editor Fallback ---
-with st.expander("নির্দিষ্ট সারি/সেল দ্রুত পরিবর্তন করুন (গ্রিডে টাইপ না হলে)"):
-    row_options = list(range(len(working_df)))
-    sel_row = st.selectbox(
-        "সারি নির্বাচন করুন (0 থেকে শুরু)",
-        options=row_options,
-        format_func=lambda i: f"Row {i} — {working_df.loc[i, 'FO_Name'] or 'খালি'}",
-    )
-    with st.form("quick_row_form"):
-        qf1, qf2 = st.columns(2)
-        q_code = qf1.text_input("FO Code", value=str(working_df.loc[sel_row, "FO_Code"]))
-        q_name = qf2.text_input("Staff / FO Name", value=str(working_df.loc[sel_row, "FO_Name"]))
-        q_vals = {}
-        q_cols = st.columns(4)
-        for idx_c, col in enumerate(NUMERIC_COLS):
-            cur_val = working_df.loc[sel_row, col]
-            init_val = None if pd.isna(cur_val) else float(cur_val)
-            q_vals[col] = q_cols[idx_c % 4].number_input(
-                col,
-                value=init_val,
-                format="%.2f",
-                key=f"q_{sel_row}_{col}_{st.session_state.editor_ver}",
-            )
-        if st.form_submit_button("সারি আপডেট করুন"):
-            updated = working_df.copy()
-            updated.loc[sel_row, "FO_Code"] = q_code
-            updated.loc[sel_row, "FO_Name"] = q_name
-            for col, val in q_vals.items():
-                updated.loc[sel_row, col] = np.nan if val is None else round(float(val), 2)
-            st.session_state.base_df = enforce_dtypes(updated)
-            st.session_state.editor_ver += 1
-            st.rerun()
-
 # --- Comparison & KPIs ---
 comp = compute_comparison(working_df)
 
@@ -561,7 +614,7 @@ due_fmt = {c: "{:.2f}" for c in due_cols if c not in ("FO_Code", "FO_Name")}
 due_styled = comp[due_cols].style.format(due_fmt).map(color_neg_good, subset=["Due_Diff"])
 st.dataframe(due_styled, use_container_width=True, hide_index=True)
 
-st.subheader("৪. ML স্যুট (IsolationForest + LOF + KMeans + Ridge)")
+st.subheader("৪. ML স্যুট (Risk Score + Dropout Alert + IsolationForest + LOF + KMeans + Ridge)")
 ml_df = run_ml_suite(comp)
 st.dataframe(
     ml_df.style.format({
@@ -570,11 +623,32 @@ st.dataframe(
         "Due_Curr": "{:.2f}",
         "Loan_Diff": "{:.2f}",
         "Savings_Diff": "{:.2f}",
+        "Risk_Score_0_100": "{:.2f}",
         "Projected_Next_OTR": "{:.2f}",
     }),
     use_container_width=True,
     hide_index=True,
 )
 
-st.subheader("৫. ভবিষ্যৎ করণীয় (LLM / AI পরামর্শ)")
+st.subheader("৫. অসঙ্গতি অডিট (Consistency Audit)")
+for item in run_consistency_audit(comp):
+    st.markdown(item)
+
+st.subheader("৬. ভবিষ্যৎ করণীয় ও মিটিং ব্রিফ (LLM / AI)")
 st.markdown(generate_llm_advice(active_branch, comp, ml_df))
+
+st.subheader("৭. Ask Your Sheet (প্রশ্নোত্তর) ও WhatsApp-ready রিপোর্ট")
+q_col, wa_col = st.columns([1, 1])
+with q_col:
+    user_q = st.text_input("ড্যাশবোর্ড সম্পর্কে প্রশ্ন করুন", placeholder="যেমন: কোন FO-এর বকেয়া সবচেয়ে বেশি বেড়েছে?")
+    if user_q:
+        st.info(answer_sheet_question(user_q, comp, ml_df))
+with wa_col:
+    wa_text = build_whatsapp_summary(active_branch, comp, ml_df)
+    st.text_area("WhatsApp-ready সারসংক্ষেপ", value=wa_text, height=220)
+    st.download_button(
+        "সারসংক্ষেপ ডাউনলোড (.txt)",
+        data=wa_text.encode("utf-8"),
+        file_name=f"{active_branch.replace(' ', '_')}_summary.txt",
+        mime="text/plain",
+    )

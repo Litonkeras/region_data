@@ -13,14 +13,7 @@ from sklearn.preprocessing import StandardScaler
 
 st.set_page_config(page_title="Khulshi Periodical Progress Dashboard", layout="wide")
 
-BRANCH_OPTIONS = [
-    "Shantir Hat (120)",
-    "Agrabad Branch",
-    "Khulshi Branch",
-    "Pahartali Branch",
-    "Halishahar Branch",
-    "Bahaddarhat Branch",
-]
+DEFAULT_BRANCH = "Khulshi Branch"
 
 NUMERIC_COLS = [
     "Member_Prev", "Member_Curr",
@@ -345,14 +338,12 @@ def color_neg_good(val):
 
 
 # --- Session State Init ---
-if "branch_list" not in st.session_state:
-    st.session_state.branch_list = list(BRANCH_OPTIONS)
-if "selected_branch" not in st.session_state:
-    st.session_state.selected_branch = BRANCH_OPTIONS[0]
-if "branch_dfs" not in st.session_state:
-    st.session_state.branch_dfs = {b: make_empty_df(3) for b in BRANCH_OPTIONS}
-if "branch_ver" not in st.session_state:
-    st.session_state.branch_ver = {b: 0 for b in BRANCH_OPTIONS}
+if "active_branch" not in st.session_state:
+    st.session_state.active_branch = DEFAULT_BRANCH
+if "editor_df" not in st.session_state:
+    st.session_state.editor_df = make_empty_df(3)
+if "editor_ver" not in st.session_state:
+    st.session_state.editor_ver = 0
 if "last_uploaded_id" not in st.session_state:
     st.session_state.last_uploaded_id = None
 if "upload_meta" not in st.session_state:
@@ -360,32 +351,7 @@ if "upload_meta" not in st.session_state:
 if "upload_status" not in st.session_state:
     st.session_state.upload_status = None
 
-# --- Header & Branch Dropdown ---
 st.title("📊 Periodical Progress AI Dashboard")
-
-c_br1, c_br2 = st.columns([2, 1])
-with c_br1:
-    selected_branch = st.selectbox(
-        "ব্রাঞ্চ নির্বাচন / পরিবর্তন করুন",
-        options=st.session_state.branch_list,
-        index=st.session_state.branch_list.index(st.session_state.selected_branch),
-    )
-    st.session_state.selected_branch = selected_branch
-with c_br2:
-    new_branch = st.text_input("নতুন ব্রাঞ্চ যুক্ত করুন", placeholder="যেমন: Patenga (125)")
-    if st.button("ব্রাঞ্চ যুক্ত করুন") and new_branch.strip():
-        nb = new_branch.strip()
-        if nb not in st.session_state.branch_list:
-            st.session_state.branch_list.append(nb)
-            st.session_state.branch_dfs[nb] = make_empty_df(3)
-            st.session_state.branch_ver[nb] = 0
-        st.session_state.selected_branch = nb
-        st.rerun()
-
-active_branch = st.session_state.selected_branch
-if active_branch not in st.session_state.branch_dfs:
-    st.session_state.branch_dfs[active_branch] = make_empty_df(3)
-    st.session_state.branch_ver[active_branch] = 0
 
 # --- File Upload ---
 uploaded = st.file_uploader(
@@ -399,33 +365,122 @@ if uploaded is not None:
         try:
             parsed_df, meta = parse_uploaded_file(uploaded)
             clean_parsed = sanitize_df(parsed_df, preserve_nan=False)
-            target_branch = meta.get("branch") or active_branch
-            if target_branch not in st.session_state.branch_list:
-                st.session_state.branch_list.append(target_branch)
-            st.session_state.branch_dfs[target_branch] = clean_parsed
-            st.session_state.branch_ver[target_branch] = st.session_state.branch_ver.get(target_branch, 0) + 1
-            st.session_state.selected_branch = target_branch
-            active_branch = target_branch
-
+            if meta.get("branch"):
+                st.session_state.active_branch = meta["branch"]
+            st.session_state.editor_df = clean_parsed
+            st.session_state.editor_ver += 1
             meta["rows"] = len(clean_parsed)
             st.session_state.upload_meta = meta
             st.session_state.last_uploaded_id = file_id
-            st.session_state.upload_status = ("success", f"`{uploaded.name}` থেকে {len(clean_parsed)}টি সারি `{target_branch}`-এ লোড হয়েছে।")
+            st.session_state.upload_status = ("success", f"`{uploaded.name}` থেকে {len(clean_parsed)}টি সারি লোড হয়েছে।")
             st.rerun()
         except Exception as e:
             st.session_state.upload_status = ("error", f"ফাইল পড়তে সমস্যা হয়েছে: {e}")
 else:
-    # ফাইল না থাকলে (বা সরিয়ে নিলে) আগের আপলোড-মেটা ক্লিয়ার রাখুন; ম্যানুয়াল স্টেট ফাঁকা রাখুন
     if st.session_state.last_uploaded_id is not None:
         st.session_state.last_uploaded_id = None
         st.session_state.upload_meta = None
         st.session_state.upload_status = None
-        st.session_state.branch_dfs[active_branch] = make_empty_df(3)
-        st.session_state.branch_ver[active_branch] = st.session_state.branch_ver.get(active_branch, 0) + 1
+        st.session_state.active_branch = DEFAULT_BRANCH
+        st.session_state.editor_df = make_empty_df(3)
+        st.session_state.editor_ver += 1
         st.rerun()
 
 if st.session_state.upload_status:
     kind, msg = st.session_state.upload_status
     (st.success if kind == "success" else st.error)(msg)
 
+active_branch = st.session_state.active_branch
+
 # --- Initial File Info ---
+if st.session_state.upload_meta:
+    st.subheader("০. আপলোডকৃত ফাইলের প্রাথমিক তথ্য")
+    m = st.session_state.upload_meta
+    mc1, mc2, mc3, mc4 = st.columns(4)
+    mc1.metric("ফাইল", m.get("file_name", "-"))
+    mc2.metric("ফরম্যাট / সাইজ", f"{m.get('format', '-')} ({m.get('size_kb', 0):.2f} KB)")
+    mc3.metric("রিপোর্টিং সময়", m.get("reporting_date") or "-")
+    mc4.metric("মোট FO সারি", f"{m.get('rows', 0):.2f}")
+    st.dataframe(st.session_state.editor_df.head(5), use_container_width=True)
+
+# --- Manual Editable Grid ---
+h_col1, h_col2 = st.columns([3, 1])
+with h_col1:
+    st.subheader(f"১. ম্যানুয়াল এডিটযোগ্য ডেটা — {active_branch}")
+with h_col2:
+    if st.button("সব সেল ফাঁকা করুন"):
+        st.session_state.editor_df = make_empty_df(3)
+        st.session_state.editor_ver += 1
+        st.rerun()
+
+column_config = {
+    "FO_Code": st.column_config.TextColumn("FO Code"),
+    "FO_Name": st.column_config.TextColumn("Staff / FO Name"),
+}
+for col in NUMERIC_COLS:
+    column_config[col] = st.column_config.NumberColumn(col, step=0.01, format="%.2f")
+
+edited_df = st.data_editor(
+    st.session_state.editor_df,
+    num_rows="dynamic",
+    use_container_width=True,
+    column_config=column_config,
+    key=f"editor_{st.session_state.editor_ver}",
+)
+st.session_state.editor_df = edited_df
+
+# --- Comparison & KPIs ---
+comp = compute_comparison(st.session_state.editor_df)
+
+c1, c2, c3, c4 = st.columns(4)
+for col_ui, metric, label in [
+    (c1, "Member", "সদস্য"),
+    (c2, "Borrower", "ঋণী"),
+    (c3, "Savings", "সঞ্চয়"),
+    (c4, "Loan", "ঋণস্থিতি"),
+]:
+    prev_s, curr_s = comp[f"{metric}_Prev"].sum(), comp[f"{metric}_Curr"].sum()
+    pct = (curr_s / prev_s * 100.00) if prev_s else 0.00
+    col_ui.metric(label, f"{curr_s:,.2f}", f"{curr_s - prev_s:+,.2f} ({pct:.2f}%)")
+
+st.subheader("২. পূর্বের ও বর্তমানের তুলনা, পার্থক্য ও অর্জনের হার")
+display_cols = [
+    "FO_Code", "FO_Name",
+    "Member_Prev", "Member_Curr", "Member_Diff", "Member_Ach_%",
+    "Borrower_Prev", "Borrower_Curr", "Borrower_Diff", "Borrower_Ach_%",
+    "Savings_Prev", "Savings_Curr", "Savings_Diff", "Savings_Ach_%",
+    "Loan_Prev", "Loan_Curr", "Loan_Diff", "Loan_Ach_%",
+    "OTR_Prev", "OTR_Curr", "OTR_Diff",
+    "PAR_Prev", "PAR_Curr", "PAR_Diff",
+]
+num_fmt = {c: "{:.2f}" for c in display_cols if c not in ("FO_Code", "FO_Name")}
+styled = (
+    comp[display_cols]
+    .style.format(num_fmt)
+    .map(color_pos_good, subset=["Member_Diff", "Borrower_Diff", "Savings_Diff", "Loan_Diff", "OTR_Diff"])
+    .map(color_neg_good, subset=["PAR_Diff"])
+)
+st.dataframe(styled, use_container_width=True)
+
+st.subheader("৩. বকেয়ার পূর্বের ও বর্তমানের পার্থক্য ও অর্জনের হার")
+due_cols = ["FO_Code", "FO_Name", "Due_Prev", "Due_Curr", "Due_Diff", "Due_Ach_%"]
+due_fmt = {c: "{:.2f}" for c in due_cols if c not in ("FO_Code", "FO_Name")}
+due_styled = comp[due_cols].style.format(due_fmt).map(color_neg_good, subset=["Due_Diff"])
+st.dataframe(due_styled, use_container_width=True)
+
+st.subheader("৪. ML স্যুট (IsolationForest + LOF + KMeans + Ridge)")
+ml_df = run_ml_suite(comp)
+st.dataframe(
+    ml_df.style.format({
+        "OTR_Curr": "{:.2f}",
+        "PAR_Curr": "{:.2f}",
+        "Due_Curr": "{:.2f}",
+        "Loan_Diff": "{:.2f}",
+        "Savings_Diff": "{:.2f}",
+        "Projected_Next_OTR": "{:.2f}",
+    }),
+    use_container_width=True,
+)
+
+st.subheader("৫. ভবিষ্যৎ করণীয় (LLM / AI পরামর্শ)")
+st.markdown(generate_llm_advice(active_branch, comp, ml_df))

@@ -1,16 +1,15 @@
 import io
 import os
-import re
 import numpy as np
 import pandas as pd
 import pdfplumber
 import streamlit as st
+from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 from sklearn.metrics import mean_absolute_error, r2_score
 from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
-from sklearn.compose import ColumnTransformer
 
 try:
     from xgboost import XGBClassifier, XGBRegressor
@@ -24,6 +23,8 @@ try:
 except Exception:
     HAS_GENAI = False
 
+BENGALI_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
+
 st.set_page_config(
     page_title="MoM Target & ML Dashboard",
     layout="wide",
@@ -34,7 +35,7 @@ st.caption("Excel, CSV ও PDF আপলোড করে পূর্ববর�
 
 
 # -----------------------------
-# Helper: File Parsing
+# Helper Functions
 # -----------------------------
 def extract_tables_from_pdf(file_bytes: bytes) -> pd.DataFrame:
     rows = []
@@ -51,10 +52,8 @@ def extract_tables_from_pdf(file_bytes: bytes) -> pd.DataFrame:
 
     max_len = max(len(r) for r in rows)
     padded = [r + [""] * (max_len - len(r)) for r in rows]
-    header = padded[0]
-    header = [h if h else f"col_{i+1}" for i, h in enumerate(header)]
-    df = pd.DataFrame(padded[1:], columns=header)
-    return df
+    header = [h if h else f"col_{i+1}" for i, h in enumerate(padded[0])]
+    return pd.DataFrame(padded[1:], columns=header)
 
 
 def load_uploaded_file(uploaded_file) -> pd.DataFrame:
@@ -63,30 +62,33 @@ def load_uploaded_file(uploaded_file) -> pd.DataFrame:
 
     if name.endswith(".csv"):
         return pd.read_csv(io.BytesIO(raw))
+
     if name.endswith((".xlsx", ".xls")):
         xl = pd.ExcelFile(io.BytesIO(raw))
         sheet = st.sidebar.selectbox("Excel Sheet নির্বাচন করুন", xl.sheet_names)
-        return xl.parse(sheet)
+        header_row = st.sidebar.number_input("Header Row (0-indexed)", min_value=0, max_value=15, value=0)
+        return xl.parse(sheet, header=header_row)
+
     if name.endswith(".pdf"):
-        df = extract_tables_from_pdf(raw)
-        if df.empty:
+        df_pdf = extract_tables_from_pdf(raw)
+        if df_pdf.empty:
             st.warning("PDF-এ স্ট্রাকচার্ড টেবিল পাওয়া যায়নি। নিচে raw text দেখানো হলো।")
             with pdfplumber.open(io.BytesIO(raw)) as pdf:
                 text = "\n".join(p.extract_text() or "" for p in pdf.pages)
             st.text_area("PDF Text", text, height=220)
-        return df
+        return df_pdf
+
     return pd.DataFrame()
 
 
 def clean_numeric_series(s: pd.Series) -> pd.Series:
-    cleaned = (
-        s.astype(str)
-        .str.replace(",", "", regex=False)
-        .str.replace("%", "", regex=False)
-        .str.replace(r"[^\d\.\-]", "", regex=True)
-        .str.strip()
-    )
-    return pd.to_numeric(cleaned, errors="coerce")
+    text = s.astype(str).str.translate(BENGALI_DIGITS).str.strip()
+    is_neg = text.str.match(r"^\(.*\)$")
+    text = text.str.replace(r"[(),]", "", regex=True)
+    text = text.str.replace(r"[^\d.\-]", "", regex=True)
+    num = pd.to_numeric(text, errors="coerce")
+    num = np.where(is_neg, -np.abs(num), num)
+    return pd.Series(num, index=s.index)
 
 
 def style_variance_table(df: pd.DataFrame, diff_cols: list[str]):
@@ -124,7 +126,7 @@ def style_variance_table(df: pd.DataFrame, diff_cols: list[str]):
 
 
 # -----------------------------
-# Sidebar Upload & Mapping
+# 1. File Upload & Column Mapping
 # -----------------------------
 uploaded = st.sidebar.file_uploader(
     "ফাইল আপলোড করুন (Excel / CSV / PDF)",
@@ -140,6 +142,9 @@ if df_raw.empty:
     st.error("ফাইল থেকে কোনো ডেটা পার্স করা যায়নি।")
     st.stop()
 
+# Clean column names
+df_raw.columns = [str(c).strip() if str(c).strip() else f"col_{i+1}" for i, c in enumerate(df_raw.columns)]
+
 st.subheader("১. Raw Data Preview (Unlocked View)")
 st.dataframe(df_raw, use_container_width=True, height=240)
 
@@ -152,48 +157,49 @@ target_col = c4.selectbox("Target কলাম", cols, index=min(2, len(cols) - 
 actual_col = c5.selectbox("Actual / Achievement কলাম", cols, index=min(3, len(cols) - 1))
 
 df = df_raw.copy()
-df["_month_str"] = df[month_col].astype(str).str.strip()
-df["_month_dt"] = pd.to_datetime(df["_month_str"], errors="coerce")
+df["_month_str"] = df[month_col].fillna("").astype(str).str.translate(BENGALI_DIGITS).str.strip()
+df = df[df["_month_str"] != ""]
+df = df[~df["_month_str"].str.lower().str.contains("total|grand", na=False)]
+
 df["_target"] = clean_numeric_series(df[target_col])
 df["_actual"] = clean_numeric_series(df[actual_col])
-df["_branch"] = df[branch_col].astype(str).str.strip() if branch_col != "(None)" else "All"
-df["_metric"] = df[metric_col].astype(str).str.strip() if metric_col != "(None)" else "Portfolio"
+df["_branch"] = df[branch_col].fillna("All").astype(str).str.strip() if branch_col != "(None)" else "All"
+df["_metric"] = df[metric_col].fillna("Portfolio").astype(str).str.strip() if metric_col != "(None)" else "Portfolio"
+
+with st.expander("🔍 কলাম ডায়াগনস্টিক (Target/Actual না মিললে এখানে দেখুন)"):
+    st.write("Selected Target sample:", df_raw[target_col].dropna().astype(str).head(15).tolist())
+    st.write("Selected Actual sample:", df_raw[actual_col].dropna().astype(str).head(15).tolist())
+    st.write("Cleaned Target non-null:", int(df["_target"].notna().sum()), "| Cleaned Actual non-null:", int(df["_actual"].notna().sum()))
 
 df = df.dropna(subset=["_target", "_actual"])
 if df.empty:
-    st.error("Target বা Actual কলামে বৈধ সংখ্যা পাওয়া যায়নি।")
+    st.error("Target বা Actual কলামে বৈধ সংখ্যা পাওয়া যায়নি। উপরে Header Row (0-indexed) পরিবর্তন করে বা সঠিক কলাম বেছে দেখুন।")
     st.stop()
 
-# Sort periods chronologically if parseable, else lexicographically
-if df["_month_dt"].notna().sum() >= max(2, int(0.6 * len(df))):
-    df["_period_key"] = df["_month_dt"].dt.to_period("M").astype(str)
-else:
-    df["_period_key"] = df["_month_str"]
-
-# Safe normalization before sorting periods
-df["_period_key"] = (
-    df["_period_key"]
-    .fillna("")
-    .astype(str)
-    .str.strip()
-)
-df = df[df["_period_key"] != ""]
-
-# Chronological sort if dates parse cleanly, otherwise safe string sort
-parsed_periods = pd.to_datetime(df["_period_key"], errors="coerce")
-if parsed_periods.notna().all():
+# Safe period normalization & sorting
+parsed_dates = pd.to_datetime(df["_month_str"], errors="coerce")
+if parsed_dates.notna().sum() >= max(2, int(0.6 * len(df))):
+    df["_period_key"] = parsed_dates.dt.to_period("M").astype(str)
     periods = (
-        pd.DataFrame({"key": df["_period_key"], "dt": parsed_periods})
+        pd.DataFrame({"key": df["_period_key"], "dt": parsed_dates.dt.to_period("M").dt.to_timestamp()})
+        .dropna(subset=["dt"])
         .drop_duplicates("key")
         .sort_values("dt")["key"]
         .tolist()
     )
+    df = df[df["_period_key"].isin(periods)]
 else:
+    df["_period_key"] = df["_month_str"]
     periods = sorted(df["_period_key"].unique(), key=lambda x: str(x))
+
+if len(periods) < 2:
+    st.warning("পূর্ববর্তী মাসের সাথে তুলনা করার জন্য অন্তত ২টি মাসের ডেটা প্রয়োজন।")
+    st.stop()
 
 p1, p2 = st.columns(2)
 prev_period = p1.selectbox("পূর্ববর্তী মাস (Previous Month)", periods, index=len(periods) - 2)
 curr_period = p2.selectbox("বর্তমান মাস (Current Month)", periods, index=len(periods) - 1)
+
 
 # -----------------------------
 # 2. MoM Comparison & Achievement
@@ -226,10 +232,8 @@ comp["MoM_Growth_%"] = np.where(
 )
 comp["Ach_Diff_pp"] = comp["Curr_Ach_%"] - comp["Prev_Ach_%"]
 
-rename_map = {"_branch": "Branch", "_metric": "Metric"}
-comp_view = comp.rename(columns=rename_map)
+comp_view = comp.rename(columns={"_branch": "Branch", "_metric": "Metric"})
 
-# KPI Summary
 tot_prev_t = comp["Prev_Target"].sum()
 tot_prev_a = comp["Prev_Actual"].sum()
 tot_curr_t = comp["Curr_Target"].sum()
@@ -248,6 +252,7 @@ st.dataframe(
     use_container_width=True,
     height=340,
 )
+
 
 # -----------------------------
 # 3. ML: Regression & Classification
@@ -303,7 +308,6 @@ if len(ml_df) >= 12 and ml_df["target_met"].nunique() >= 2:
     m1.metric("Regression MAE (Ach Ratio)", f"{mae:.3f}")
     m2.metric("Regression R²", f"{r2:.3f}" if pd.notna(r2) else "N/A")
 
-    # Next-month / current-period risk & shortfall action plan
     curr_pred_df = comp.copy()
     curr_pred_df["_period_key"] = curr_period
     curr_pred_df["_target"] = curr_pred_df["Curr_Target"]
@@ -329,15 +333,15 @@ if len(ml_df) >= 12 and ml_df["target_met"].nunique() >= 2:
         use_container_width=True,
     )
 else:
-    # Heuristic / Gap-based fallback when dataset is small
     st.info("ML ট্রেনিংয়ের জন্য পর্যাপ্ত বৈচিত্র্যময় সারি কম থাকায় Rule-based Target Gap Action Plan দেখানো হলো।")
     gap_df = comp.copy()
     gap_df["Shortfall_To_Target"] = np.maximum(0.0, gap_df["Curr_Target"] - gap_df["Curr_Actual"])
     gap_df["Daily_Run_Rate_Needed_30d"] = gap_df["Shortfall_To_Target"] / 30.0
     st.dataframe(gap_df, use_container_width=True)
 
+
 # -----------------------------
-# 4. Optional LLM Executive Summary
+# 4. Optional LLM Summary
 # -----------------------------
 st.subheader("৪. LLM Executive Summary (ঐচ্ছিক)")
 api_key = os.getenv("GEMINI_API_KEY", "")
@@ -354,6 +358,7 @@ if st.button("Gemini দিয়ে সামারি তৈরি করু�
         )
         resp = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
         st.markdown(resp.text)
+
 
 # -----------------------------
 # 5. Export

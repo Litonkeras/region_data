@@ -53,6 +53,24 @@ def find_col(df: pd.DataFrame, candidates: list[str]) -> str | None:
     return None
 
 
+def split_due_otr_par_from_line(line: str):
+    """
+    লাইনের শেষ থেকে Total Due Current, OTR Curr এবং PAR Curr আলাদা করে।
+    উদাহরণ: ... 1,532,019.76 90.34 17.76
+    """
+    m = re.search(
+        r"(?P<due>\d[\d,]*\.\d{2})\s+(?P<otr>\d{1,3}\.\d{2})\s+(?P<par>\d{1,3}\.\d{2})\s*$",
+        line.strip(),
+    )
+    if not m:
+        return np.nan, np.nan, np.nan, line
+    total_due_curr = to_num(m.group("due"))
+    otr_curr = float(m.group("otr"))
+    par_curr = float(m.group("par"))
+    prefix = line[: m.start()].strip()
+    return total_due_curr, otr_curr, par_curr, prefix
+
+
 def parse_sdi_pdf(file_bytes: bytes, file_name: str) -> tuple[dict, pd.DataFrame]:
     with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
         text = "\n".join(p.extract_text() or "" for p in pdf.pages)
@@ -66,7 +84,6 @@ def parse_sdi_pdf(file_bytes: bytes, file_name: str) -> tuple[dict, pd.DataFrame
     lines = [re.sub(r"\s+", " ", ln).strip() for ln in text.splitlines() if ln.strip()]
     fo_rows = []
 
-    # Flexible match for SL. No., Field officer Code, Field officer Name, Member Curr/Prev, and numeric columns
     fo_pattern = re.compile(
         r"^(?:\d+\s+)?(\d{3,6})\s+(.+?)\s+(\d+)\s+(\d+)\s+(-?\d[\d,\.\s-]*)$"
     )
@@ -81,13 +98,19 @@ def parse_sdi_pdf(file_bytes: bytes, file_name: str) -> tuple[dict, pd.DataFrame
             if not clean_name or re.fullmatch(r"[\d\W]+", clean_name):
                 continue
 
-            nums = [to_num(x) for x in re.findall(r"-?\d[\d,\.]*", rest)]
+            total_due_curr, otr, par, prefix = split_due_otr_par_from_line(ln)
+            nums = [to_num(x) for x in re.findall(r"\d[\d,]*\.\d{2}|\d+", rest)]
             nums = [x for x in nums if not np.isnan(x)]
-            if len(nums) < 4:
-                continue
 
-            otr = nums[-2] if len(nums) >= 2 else np.nan
-            par = nums[-1] if len(nums) >= 1 else np.nan
+            # Fallback if trailing regex didn't match
+            if np.isnan(otr) and len(nums) >= 2:
+                otr = nums[-2]
+            if np.isnan(par) and len(nums) >= 1:
+                par = nums[-1]
+            if np.isnan(total_due_curr) and len(nums) >= 3:
+                candidate_due = nums[-3]
+                if candidate_due < 100_000_000:
+                    total_due_curr = candidate_due
 
             fo_rows.append({
                 "Branch": branch_name,
@@ -101,7 +124,7 @@ def parse_sdi_pdf(file_bytes: bytes, file_name: str) -> tuple[dict, pd.DataFrame
                 "Savings_Curr": nums[3] if len(nums) > 3 else np.nan,
                 "Loan_Prev": nums[4] if len(nums) > 4 else np.nan,
                 "Loan_Curr": nums[5] if len(nums) > 5 else np.nan,
-                "Total_Due_Curr": nums[-3] if len(nums) >= 3 else np.nan,
+                "Total_Due_Curr": total_due_curr,
                 "OTR_Curr": otr,
                 "PAR_Curr": par,
             })
@@ -259,9 +282,9 @@ summary_comp = pd.DataFrame([
     {"Metric": "Member", "Prev": mem_prev, "Curr": mem_curr, "Diff": mem_curr - mem_prev, "Status": "বৃদ্ধি" if mem_curr >= mem_prev else "হ্রাস"},
     {"Metric": "Savings", "Prev": sav_prev, "Curr": sav_curr, "Diff": sav_curr - sav_prev, "Status": "বৃদ্ধি" if sav_curr >= sav_prev else "হ্রাস"},
     {"Metric": "Loan Outstanding", "Prev": loan_prev, "Curr": loan_curr, "Diff": loan_curr - loan_prev, "Status": "বৃদ্ধি" if loan_curr >= loan_prev else "হ্রাস"},
-    {"Metric": "Total Due (Curr)", "Prev": np.nan, "Curr": due_curr, "Diff": np.nan, "Status": "মনিটর করুন"},
-    {"Metric": "OTR (Avg %)", "Prev": 100.0, "Curr": otr_curr, "Diff": otr_curr - 100.0, "Status": "ঘাটতি (vs 100%)" if otr_curr < 100 else "লক্ষ্য পূরণ"},
-    {"Metric": "PAR (Avg %)", "Prev": np.nan, "Curr": par_curr, "Diff": par_curr, "Status": "উচ্চ ঝুঁকি" if par_curr > 20 else "নিয়ন্ত্রণে"},
+    {"Metric": "Total Due Current", "Prev": np.nan, "Curr": due_curr, "Diff": np.nan, "Status": "মনিটর করুন"},
+    {"Metric": "OTR Curr (Avg %)", "Prev": 100.0, "Curr": otr_curr, "Diff": otr_curr - 100.0, "Status": "ঘাটতি (vs 100%)" if otr_curr < 100 else "লক্ষ্য পূরণ"},
+    {"Metric": "PAR Curr (Avg %)", "Prev": np.nan, "Curr": par_curr, "Diff": par_curr, "Status": "উচ্চ ঝুঁকি" if par_curr > 20 else "নিয়ন্ত্রণে"},
 ])
 
 st.markdown("### ১. পূর্ববর্তী বনাম বর্তমান মাস (সিলেক্টেড শাখা/স্টাফ)")
@@ -274,65 +297,4 @@ st.markdown("### ২. Field Officer Name অনুযায়ী বিস্�
 cols_show = [
     "Branch", "FO_Code", "Field Officer Name",
     "Member_Prev", "Member_Curr", "Member_Diff",
-    "Savings_Prev", "Savings_Curr", "Savings_Diff", "Savings_Growth_%",
-    "Loan_Prev", "Loan_Curr", "Loan_Diff", "Total_Due_Curr",
-    "OTR_Curr", "OTR_Gap_pp", "PAR_Curr", "Action_Plan",
-]
-st.dataframe(
-    style_diff(df_view[cols_show], ["Member_Diff", "Savings_Diff", "Savings_Growth_%", "Loan_Diff", "OTR_Gap_pp"]),
-    use_container_width=True,
-)
-
-# -----------------------------
-# 3. ML Risk & Stress Prediction
-# -----------------------------
-st.markdown("### ৩. Scikit-learn / XGBoost — ঝুঁকি ও লক্ষ্য পূর্বাভাস")
-feat_cols = ["Member_Curr", "Savings_Curr", "Loan_Curr", "Total_Due_Curr", "OTR_Curr", "PAR_Curr"]
-ml_data = df_branch[feat_cols].dropna()
-
-if len(ml_data) >= 4:
-    y_reg = (100.0 - ml_data["OTR_Curr"]) + ml_data["PAR_Curr"] * 0.5
-    y_clf = ((ml_data["OTR_Curr"] < 88) | (ml_data["PAR_Curr"] > 25)).astype(int)
-
-    model_name = st.selectbox("অ্যালগরিদম", ["RandomForest"] + (["XGBoost"] if HAS_XGB else []))
-    if model_name == "XGBoost" and HAS_XGB:
-        reg = XGBRegressor(n_estimators=50, max_depth=3, random_state=42)
-        clf = XGBClassifier(n_estimators=50, max_depth=3, eval_metric="logloss", random_state=42)
-    else:
-        reg = RandomForestRegressor(n_estimators=100, random_state=42)
-        clf = RandomForestClassifier(n_estimators=100, random_state=42)
-
-    reg_pipe = Pipeline([("scaler", StandardScaler()), ("model", reg)]).fit(ml_data, y_reg)
-    pred_df = df_branch.loc[ml_data.index, ["Branch", "FO_Code", "Field Officer Name", "OTR_Curr", "PAR_Curr", "Action_Plan"]].copy()
-    pred_df["Stress_Index"] = reg_pipe.predict(ml_data)
-    if y_clf.nunique() >= 2:
-        clf_pipe = Pipeline([("scaler", StandardScaler()), ("model", clf)]).fit(ml_data, y_clf)
-        pred_df["High_Risk_Prob_%"] = clf_pipe.predict_proba(ml_data)[:, 1] * 100
-
-    if selected_staff_name != "সব স্টাফ (All Staff)":
-        pred_df = pred_df[pred_df["Field Officer Name"] == selected_staff_name]
-
-    st.dataframe(pred_df.sort_values("Stress_Index", ascending=False), use_container_width=True)
-
-# -----------------------------
-# 4. Summary & LLM
-# -----------------------------
-st.markdown("### ৪. ঘাটতির করণীয় ও ভবিষ্যৎ পরিকল্পনা সামারি")
-api_key = os.getenv("GEMINI_API_KEY", "")
-if st.button("Gemini দিয়ে সামারি তৈরি করুন"):
-    if HAS_GENAI and api_key:
-        client = genai.Client(api_key=api_key)
-        prompt = (
-            f"নির্বাচিত স্কোপ: {scope_title}\n"
-            f"সামারি:\n{summary_comp.to_csv(index=False)}\n"
-            f"বিস্তারিত:\n{df_view[cols_show].to_csv(index=False)}\n"
-            "বাংলায় পূর্ববর্তী বনাম বর্তমান মাসের তুলনা, অর্জনের ঘাটতি, এবং পরবর্তী মাসের করণীয় ও ভবিষ্যৎ পরিকল্পনা লিখুন।"
-        )
-        st.markdown(client.models.generate_content(model="gemini-2.5-flash", contents=prompt).text)
-    else:
-        otr_gap = round(100.0 - otr_curr, 2) if pd.notna(otr_curr) else 0.0
-        st.markdown(
-            f"- **{scope_title}**-এর গড় **OTR {otr_curr:.2f}%** (ঘাটতি **{otr_gap:.2f} pp**); সাপ্তাহিক কিস্তি ফলোআপ ও প্রাক-রিমাইন্ডার বাড়ান।\n"
-            f"- গড় **PAR {par_curr:.2f}%** ও মোট বকেয়া **{due_curr:,.2f}** কমাতে মেয়াদোত্তীর্ণ ঋণের আলাদা রিকভারি ক্যাম্প করুন।\n"
-            f"- সঞ্চয় প্রবৃদ্ধি (**{sav_curr - sav_prev:+,.2f}**) ধরে রেখে ঋণস্থিতি বৃদ্ধির সাথে সামঞ্জস্য রাখুন।"
-        )
+    "Savings_Prev", "Savings_

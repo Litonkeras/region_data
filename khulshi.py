@@ -383,4 +383,166 @@ raw_pdf_texts = {}
 
 for f in uploaded_files:
     raw = f.getvalue()
-    if f.name.lower
+    if f.name.lower().endswith(".pdf"):
+        meta, df_fo = parse_sdi_pdf(raw, f.name)
+        raw_pdf_texts[f.name] = meta.get("raw_text", "")
+    else:
+        df_fo = parse_tabular_file(raw, f.name)
+
+    row_count = 0 if df_fo is None or df_fo.empty else len(df_fo)
+    status_rows.append({"File": f.name, "Parsed_Rows": row_count})
+    if row_count > 0:
+        frames.append(df_fo)
+
+st.caption("আপলোড ও পার্সিং স্ট্যাটাস:")
+st.dataframe(pd.DataFrame(status_rows), use_container_width=True, hide_index=True)
+
+if not frames:
+    st.error("আপলোড করা ফাইল থেকে কোনো Field Officer রো পার্স করা যায়নি। নিচের টেক্সট প্রিভিউ দেখে ফরম্যাট যাচাই করুন।")
+    for fname, txt in raw_pdf_texts.items():
+        with st.expander(f"PDF Text Preview: {fname}"):
+            st.text(txt[:2500] or "PDF থেকে টেক্সট পাওয়া যায়নি।")
+    st.stop()
+
+df_all = enrich_metrics(pd.concat(frames, ignore_index=True))
+
+# -----------------------------
+# Dropdown Filters
+# -----------------------------
+branches = sorted(df_all["Branch"].dropna().unique().tolist())
+f1, f2 = st.columns(2)
+selected_branch = f1.selectbox("শাখা নির্বাচন করুন (Branch)", ["সব শাখা (All Branches)"] + branches)
+
+df_branch = df_all if selected_branch == "সব শাখা (All Branches)" else df_all[df_all["Branch"] == selected_branch]
+
+staff_names = ["সব স্টাফ (All Staff)"] + sorted(df_branch["Field Officer Name"].dropna().unique().tolist())
+selected_staff_name = f2.selectbox("Field Officer Name নির্বাচন করুন", staff_names)
+
+if selected_staff_name == "সব স্টাফ (All Staff)":
+    df_view = df_branch.copy()
+    scope_title = f"{selected_branch} — সব স্টাফ"
+else:
+    df_view = df_branch[df_branch["Field Officer Name"] == selected_staff_name].copy()
+    scope_title = f"{selected_branch} — {selected_staff_name}"
+
+st.subheader(f"তুলনা চিত্র: {scope_title}")
+
+# -----------------------------
+# 1. Summary Table
+# -----------------------------
+mem_prev = df_view["Member_Prev"].sum()
+mem_curr = df_view["Member_Curr"].sum()
+sav_prev = df_view["Savings_Prev"].sum()
+sav_curr = df_view["Savings_Curr"].sum()
+loan_prev = df_view["Loan_Prev"].sum()
+loan_curr = df_view["Loan_Curr"].sum()
+due_curr = df_view["Total_Due_Curr"].sum()
+otr_curr = df_view["OTR_Curr"].mean()
+par_curr = df_view["PAR_Curr"].mean()
+
+summary_comp = pd.DataFrame([
+    {"Metric": "Member", "Prev": mem_prev, "Curr": mem_curr, "Diff": mem_curr - mem_prev, "Status": "বৃদ্ধি" if mem_curr >= mem_prev else "হ্রাস"},
+    {"Metric": "Savings", "Prev": sav_prev, "Curr": sav_curr, "Diff": sav_curr - sav_prev, "Status": "বৃদ্ধি" if sav_curr >= sav_prev else "হ্রাস"},
+    {"Metric": "Loan Outstanding", "Prev": loan_prev, "Curr": loan_curr, "Diff": loan_curr - loan_prev, "Status": "বৃদ্ধি" if loan_curr >= loan_prev else "হ্রাস"},
+    {"Metric": "Total Due Current", "Prev": np.nan, "Curr": due_curr, "Diff": np.nan, "Status": "মনিটর করুন"},
+    {"Metric": "OTR Curr (Avg %)", "Prev": 100.0, "Curr": otr_curr, "Diff": otr_curr - 100.0, "Status": "ঘাটতি (vs 100%)" if otr_curr < 100 else "লক্ষ্য পূরণ"},
+    {"Metric": "PAR Curr (Avg %)", "Prev": np.nan, "Curr": par_curr, "Diff": par_curr, "Status": "উচ্চ ঝুঁকি" if par_curr > 20 else "নিয়ন্ত্রণে"},
+])
+
+st.markdown("### ১. পূর্ববর্তী বনাম বর্তমান মাস")
+st.dataframe(style_diff(summary_comp, ["Diff"]), use_container_width=True)
+
+# -----------------------------
+# 2. Staff Breakdown Table
+# -----------------------------
+st.markdown("### ২. Field Officer Name অনুযায়ী বিস্তারিত তুলনা")
+cols_show = [
+    "Branch", "FO_Code", "Field Officer Name",
+    "Member_Prev", "Member_Curr", "Member_Diff",
+    "Savings_Prev", "Savings_Curr", "Savings_Diff", "Savings_Growth_%",
+    "Loan_Prev", "Loan_Curr", "Loan_Diff",
+    "Total_Due_Curr", "OTR_Curr", "PAR_Curr", "OTR_Gap_pp", "Action_Plan",
+]
+st.dataframe(
+    style_diff(df_view[cols_show], ["Member_Diff", "Savings_Diff", "Savings_Growth_%", "Loan_Diff", "OTR_Gap_pp"]),
+    use_container_width=True,
+    column_config={
+        "Total_Due_Curr": st.column_config.NumberColumn("Total Due Current", format="%.2f"),
+        "OTR_Curr": st.column_config.NumberColumn("OTR Curr (%)", format="%.2f"),
+        "PAR_Curr": st.column_config.NumberColumn("PAR Curr (%)", format="%.2f"),
+    },
+)
+
+# -----------------------------
+# 3. ML Risk & Stress Prediction
+# -----------------------------
+st.markdown("### ৩. Scikit-learn / XGBoost — ঝুঁকি ও লক্ষ্য পূর্বাভাস")
+feat_cols = ["Member_Curr", "Savings_Curr", "Loan_Curr", "Total_Due_Curr", "OTR_Curr", "PAR_Curr"]
+ml_data = df_branch[feat_cols].dropna()
+
+if len(ml_data) >= 4:
+    y_reg = (100.0 - ml_data["OTR_Curr"]) + ml_data["PAR_Curr"] * 0.5
+    y_clf = ((ml_data["OTR_Curr"] < 88) | (ml_data["PAR_Curr"] > 25)).astype(int)
+
+    model_name = st.selectbox("অ্যালগরিদম", ["RandomForest"] + (["XGBoost"] if HAS_XGB else []))
+    if model_name == "XGBoost" and HAS_XGB:
+        reg = XGBRegressor(n_estimators=50, max_depth=3, random_state=42)
+        clf = XGBClassifier(n_estimators=50, max_depth=3, eval_metric="logloss", random_state=42)
+    else:
+        reg = RandomForestRegressor(n_estimators=100, random_state=42)
+        clf = RandomForestClassifier(n_estimators=100, random_state=42)
+
+    reg_pipe = Pipeline([("scaler", StandardScaler()), ("model", reg)]).fit(ml_data, y_reg)
+    pred_df = df_branch.loc[ml_data.index, ["Branch", "FO_Code", "Field Officer Name", "OTR_Curr", "PAR_Curr", "Action_Plan"]].copy()
+    pred_df["Stress_Index"] = reg_pipe.predict(ml_data)
+    if y_clf.nunique() >= 2:
+        clf_pipe = Pipeline([("scaler", StandardScaler()), ("model", clf)]).fit(ml_data, y_clf)
+        pred_df["High_Risk_Prob_%"] = clf_pipe.predict_proba(ml_data)[:, 1] * 100
+
+    if selected_staff_name != "সব স্টাফ (All Staff)":
+        pred_df = pred_df[pred_df["Field Officer Name"] == selected_staff_name]
+
+    st.dataframe(pred_df.sort_values("Stress_Index", ascending=False), use_container_width=True)
+else:
+    st.info("ML ঝুঁকি পূর্বাভাসের জন্য অন্তত ৪ জন স্টাফের সম্পূর্ণ ডেটা প্রয়োজন।")
+
+# -----------------------------
+# 4. Summary & LLM
+# -----------------------------
+st.markdown("### ৪. ঘাটতির করণীয় ও ভবিষ্যৎ পরিকল্পনা সামারি")
+st.markdown(build_rule_based_summary(selected_branch, selected_staff_name, df_branch, df_view))
+
+api_key = os.getenv("GEMINI_API_KEY", "")
+if st.button("Gemini দিয়ে আরও বিস্তারিত সামারি তৈরি করুন"):
+    if HAS_GENAI and api_key:
+        client = genai.Client(api_key=api_key)
+        target_instruction = (
+            f"নির্দিষ্ট কর্মী '{selected_staff_name}'-এর নাম উল্লেখ করে তার ঘাটতির কারণ ও ভবিষ্যতে কীভাবে আরও ভালো করতে পারবেন তার পরামর্শ দিন।"
+            if selected_staff_name != "সব স্টাফ (All Staff)"
+            else f"নির্বাচিত শাখা '{selected_branch}'-এর সামগ্রিক ঘাটতি, সেরা ও দুর্বল স্টাফ, এবং পরবর্তী মাসের পরিকল্পনা দিন।"
+        )
+        prompt = (
+            f"নির্বাচিত স্কোপ: {scope_title}\n"
+            f"{target_instruction}\n"
+            f"সামারি:\n{summary_comp.to_csv(index=False)}\n"
+            f"বিস্তারিত:\n{df_view[cols_show].to_csv(index=False)}\n"
+            "বাংলায় বুলেট পয়েন্টে লিখুন।"
+        )
+        st.markdown(client.models.generate_content(model="gemini-2.5-flash", contents=prompt).text)
+    else:
+        st.info("GEMINI_API_KEY সেট করা না থাকায় উপরে স্বয়ংক্রিয় রুল-ভিত্তিক পরামর্শ দেখানো হয়েছে।")
+
+# -----------------------------
+# 5. Export
+# -----------------------------
+out_buf = io.BytesIO()
+with pd.ExcelWriter(out_buf, engine="openpyxl") as writer:
+    summary_comp.to_excel(writer, sheet_name="Summary_Comparison", index=False)
+    df_view[cols_show].to_excel(writer, sheet_name="Staff_Comparison", index=False)
+
+st.download_button(
+    label="📥 তুলনামূলক রিপোর্ট (Excel) ডাউনলোড করুন",
+    data=out_buf.getvalue(),
+    file_name="sdi_mom_comparison.xlsx",
+    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+)

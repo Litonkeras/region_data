@@ -21,11 +21,13 @@ try:
 except Exception:
     HAS_GENAI = False
 
-st.set_page_config(
-    page_title="SDI Multi-Branch & Staff MoM Dashboard",
-    layout="wide",
-    initial_sidebar_state="expanded",
+st.set_page_config(page_title="SDI Dashboard", layout="wide")
+uploaded_files = st.file_uploader(
+    "ফাইল আপলোড করুন",
+    type=["pdf", "xlsx", "xls", "csv", "tsv"],
+    accept_multiple_files=True,
 )
+st.write("Uploaded count:", len(uploaded_files) if uploaded_files else 0))
 st.title("📊 SDI শাখা ও স্টাফভিত্তিক পূর্ববর্তী বনাম বর্তমান মাস তুলনা")
 
 

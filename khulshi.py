@@ -89,8 +89,14 @@ def clean_num(val) -> float:
         return 0.00
 
 
+def is_html_content(raw: bytes) -> bool:
+    sample = raw[:4096].lstrip(b"\xef\xbb\xbf \t\r\n").lower()
+    return any(tok in sample for tok in (b"<html", b"<!doctype", b"<table", b"<div", b"<tr"))
+
+
 def cells_to_record(cells: list[str]) -> dict | None:
-    if len(cells) < 10 or not re.fullmatch(r"\d+", cells[0].strip()):
+    cells = [re.sub(r"\s+", " ", str(c or "")).strip() for c in cells]
+    if len(cells) < 10 or not re.fullmatch(r"\d+", cells[0]):
         return None
     if len(cells) >= 28:
         due_prev = clean_num(cells[22]) if len(cells) > 22 else 0.00
@@ -142,7 +148,7 @@ def parse_html_xls(raw: bytes) -> tuple[pd.DataFrame, dict]:
 
 
 def map_dataframe_columns(df: pd.DataFrame) -> pd.DataFrame:
-    col_map = {c.strip().lower(): c for c in df.columns if isinstance(c, str)}
+    col_map = {str(c).strip().lower(): c for c in df.columns if c is not None}
 
     def pick(candidates, default=0.00, is_str=False):
         for cand in candidates:
@@ -170,24 +176,39 @@ def map_dataframe_columns(df: pd.DataFrame) -> pd.DataFrame:
     })
 
 
+def extract_positional_from_raw_sheet(raw_df: pd.DataFrame) -> pd.DataFrame:
+    records = []
+    for _, row in raw_df.iterrows():
+        cells = ["" if pd.isna(v) else str(v).strip() for v in row.tolist()]
+        rec = cells_to_record(cells)
+        if rec:
+            records.append(rec)
+    return pd.DataFrame(records)
+
+
 def parse_uploaded_file(uploaded_file) -> tuple[pd.DataFrame, dict]:
     name = uploaded_file.name.lower()
     raw = uploaded_file.getvalue()
-    stripped = raw.lstrip(b"\xef\xbb\xbf \t\r\n")
     meta = {"file_name": uploaded_file.name, "size_kb": round(len(raw) / 1024, 2), "format": name.split(".")[-1].upper()}
 
-    if name.endswith((".html", ".htm")) or (name.endswith(".xls") and stripped.startswith(b"<")):
+    # 1) HTML-disguised .xls / .html
+    if name.endswith((".html", ".htm")) or (name.endswith(".xls") and is_html_content(raw)):
         df, h_meta = parse_html_xls(raw)
         meta.update(h_meta)
-        if df.empty:
-            raise ValueError("HTML/XLS ফাইলে ফিল্ড অফিসারের সারি পাওয়া যায়নি।")
-        return df, meta
+        if not df.empty:
+            return df, meta
+        raise ValueError("HTML/XLS ফাইলে ফিল্ড অফিসারের সারি পাওয়া যায়নি।")
 
+    # 2) CSV
     if name.endswith(".csv"):
         df = pd.read_csv(io.BytesIO(raw))
         meta["sheets"] = ["CSV"]
-        return map_dataframe_columns(df), meta
+        mapped = map_dataframe_columns(df)
+        if not mapped.empty:
+            return mapped, meta
+        raise ValueError("CSV ফাইলে ডেটা পাওয়া যায়নি।")
 
+    # 3) Real Excel (.xlsx / .xls) with named + positional fallback
     if name.endswith((".xlsx", ".xls")):
         engine = "openpyxl" if name.endswith(".xlsx") else "xlrd"
         xls = pd.ExcelFile(io.BytesIO(raw), engine=engine)
@@ -195,11 +216,25 @@ def parse_uploaded_file(uploaded_file) -> tuple[pd.DataFrame, dict]:
         for sheet in xls.sheet_names:
             df = pd.read_excel(xls, sheet_name=sheet)
             mapped = map_dataframe_columns(df)
-            if (mapped[["Member_Curr", "Savings_Curr", "Loan_Curr"]].sum().sum() > 0) or ("fo_name" in [c.lower() for c in df.columns]):
+            has_named = any(k in [str(c).strip().lower() for c in df.columns] for k in ("fo_name", "field officer name", "member_curr", "savings_curr", "loan_curr"))
+            if has_named and not mapped.empty:
                 meta["active_sheet"] = sheet
                 return mapped, meta
+
+            raw_sheet = pd.read_excel(xls, sheet_name=sheet, header=None)
+            pos_df = extract_positional_from_raw_sheet(raw_sheet)
+            if not pos_df.empty:
+                meta["active_sheet"] = sheet
+                return pos_df, meta
+
+        # Last-resort: return first non-empty sheet mapped with defaults so user can edit
+        first_df = pd.read_excel(xls, sheet_name=xls.sheet_names[0])
+        if not first_df.empty:
+            meta["active_sheet"] = xls.sheet_names[0]
+            return map_dataframe_columns(first_df), meta
         raise ValueError("Excel শিটে মানানসই ডেটা কলাম পাওয়া যায়নি।")
 
+    # 4) PDF
     if name.endswith(".pdf"):
         import pdfplumber
         records = []
@@ -208,8 +243,7 @@ def parse_uploaded_file(uploaded_file) -> tuple[pd.DataFrame, dict]:
             for page in pdf.pages:
                 for tbl in page.extract_tables() or []:
                     for row in tbl:
-                        cells = [re.sub(r"\s+", " ", c).strip() if c else "" for c in row]
-                        rec = cells_to_record(cells)
+                        rec = cells_to_record(row or [])
                         if rec:
                             records.append(rec)
         if records:

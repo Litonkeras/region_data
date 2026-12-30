@@ -22,14 +22,6 @@ BRANCH_OPTIONS = [
     "Bahaddarhat Branch",
 ]
 
-DEFAULT_STAFF_OPTIONS = [
-    "Md Asadul Islam",
-    "MD ABDUL KADER",
-    "MD JUEL RANA",
-    "New Field Officer 1",
-    "New Field Officer 2",
-]
-
 DEFAULT_ROWS = [
     {
         "FO_Code": "2061",
@@ -213,7 +205,10 @@ def parse_uploaded_file(uploaded_file) -> tuple[pd.DataFrame, dict]:
         for sheet in xls.sheet_names:
             df = pd.read_excel(xls, sheet_name=sheet)
             mapped = map_dataframe_columns(df)
-            has_named = any(k in [str(c).strip().lower() for c in df.columns] for k in ("fo_name", "field officer name", "member_curr", "savings_curr", "loan_curr"))
+            has_named = any(
+                k in [str(c).strip().lower() for c in df.columns]
+                for k in ("fo_name", "field officer name", "member_curr", "savings_curr", "loan_curr")
+            )
             if has_named and not mapped.empty:
                 meta["active_sheet"] = sheet
                 return mapped, meta
@@ -258,7 +253,7 @@ def sanitize_df(df: pd.DataFrame) -> pd.DataFrame:
             d[col] = 100.00 if col == "OTR_Prev" else (0.00 if col in NUMERIC_COLS else "")
     d = d[REQUIRED_COLS].copy()
     d["FO_Code"] = d["FO_Code"].fillna("").astype(str)
-    d["FO_Name"] = d["FO_Name"].fillna("Unknown").astype(str)
+    d["FO_Name"] = d["FO_Name"].fillna("").astype(str)
     for col in NUMERIC_COLS:
         d[col] = pd.to_numeric(d[col], errors="coerce").fillna(0.00).round(2)
     return d.reset_index(drop=True)
@@ -383,8 +378,6 @@ if "branch_dfs" not in st.session_state:
     }
 if "branch_ver" not in st.session_state:
     st.session_state.branch_ver = {b: 0 for b in BRANCH_OPTIONS}
-if "staff_list" not in st.session_state:
-    st.session_state.staff_list = list(DEFAULT_STAFF_OPTIONS)
 if "last_uploaded_id" not in st.session_state:
     st.session_state.last_uploaded_id = None
 if "upload_meta" not in st.session_state:
@@ -439,10 +432,6 @@ if uploaded is not None:
             st.session_state.selected_branch = target_branch
             active_branch = target_branch
 
-            for name_val in clean_parsed["FO_Name"].unique():
-                if name_val and name_val not in st.session_state.staff_list:
-                    st.session_state.staff_list.append(name_val)
-
             meta["rows"] = len(clean_parsed)
             st.session_state.upload_meta = meta
             st.session_state.last_uploaded_id = file_id
@@ -466,26 +455,13 @@ if st.session_state.upload_meta:
     mc4.metric("মোট FO সারি", f"{m.get('rows', 0):.2f}")
     st.dataframe(st.session_state.branch_dfs[active_branch].head(5), use_container_width=True)
 
-# --- Staff Dropdown Management ---
-with st.expander("স্টাফ/FO ড্রপডাউন লিস্টে নতুন নাম যুক্ত করুন"):
-    new_staff = st.text_input("নতুন স্টাফের নাম", placeholder="যেমন: Md Karim Uddin")
-    if st.button("স্টাফ যুক্ত করুন") and new_staff.strip():
-        ns = new_staff.strip()
-        if ns not in st.session_state.staff_list:
-            st.session_state.staff_list.append(ns)
-            st.session_state.branch_ver[active_branch] = st.session_state.branch_ver.get(active_branch, 0) + 1
-            st.rerun()
-
-# --- Manual Editable Grid (Per-Branch, Direct Return Sync) ---
+# --- Manual Editable Grid (Direct Keyboard Typing on Every Cell) ---
 st.subheader(f"১. ম্যানুয়াল এডিটযোগ্য ডেটা — {active_branch}")
 current_df = st.session_state.branch_dfs[active_branch]
-staff_options = sorted(
-    set(st.session_state.staff_list) | set(current_df["FO_Name"].dropna().astype(str))
-)
 
 column_config = {
     "FO_Code": st.column_config.TextColumn("FO Code"),
-    "FO_Name": st.column_config.SelectboxColumn("Staff / FO Name", options=staff_options, required=False),
+    "FO_Name": st.column_config.TextColumn("Staff / FO Name"),
 }
 for col in NUMERIC_COLS:
     column_config[col] = st.column_config.NumberColumn(col, step=0.01, format="%.2f")

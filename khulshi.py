@@ -21,7 +21,11 @@ try:
 except Exception:
     HAS_GENAI = False
 
-st.set_page_config(page_title="SDI Multi-Branch & Staff MoM Dashboard", layout="wide")
+st.set_page_config(
+    page_title="SDI Multi-Branch & Staff MoM Dashboard",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
 st.title("📊 SDI শাখা ও স্টাফভিত্তিক পূর্ববর্তী বনাম বর্তমান মাস তুলনা")
 
 
@@ -266,167 +270,55 @@ def style_diff(df: pd.DataFrame, cols: list[str]):
     return df.style.map(clr, subset=existing) if existing else df.style
 
 
-# -----------------------------
-# Upload Files
-# -----------------------------
-uploaded_files = st.file_uploader(
-    "এক বা একাধিক PDF / Excel / CSV ফাইল আপলোড করুন",
-    type=["pdf", "xlsx", "xls", "csv", "tsv"],
-    accept_multiple_files=True,
-)
+def build_rule_based_summary(
+    selected_branch: str,
+    selected_staff_name: str,
+    df_branch: pd.DataFrame,
+    df_view: pd.DataFrame,
+) -> str:
+    mem_diff = df_view["Member_Diff"].sum()
+    sav_diff = df_view["Savings_Diff"].sum()
+    loan_diff = df_view["Loan_Diff"].sum()
+    due_curr = df_view["Total_Due_Curr"].sum()
+    otr_curr = df_view["OTR_Curr"].mean()
+    par_curr = df_view["PAR_Curr"].mean()
+    otr_gap = 100.0 - otr_curr if pd.notna(otr_curr) else 0.0
 
-if not uploaded_files:
-    st.info("বাম পাশ থেকে এক বা একাধিক শাখার Periodical Progress PDF, Excel বা CSV আপলোড করুন।")
-    st.stop()
-
-frames = []
-for f in uploaded_files:
-    raw = f.getvalue()
-    if f.name.lower().endswith(".pdf"):
-        _, df_fo = parse_sdi_pdf(raw, f.name)
-    else:
-        df_fo = parse_tabular_file(raw, f.name)
-    if not df_fo.empty:
-        frames.append(df_fo)
-
-if not frames:
-    st.error("আপলোড করা ফাইল থেকে Field Officer ডেটা পার্স করা যায়নি।")
-    st.stop()
-
-df_all = enrich_metrics(pd.concat(frames, ignore_index=True))
-
-# -----------------------------
-# Dropdown Filters: Branch & Field Officer Name
-# -----------------------------
-branches = sorted(df_all["Branch"].dropna().unique().tolist())
-f1, f2 = st.columns(2)
-selected_branch = f1.selectbox("শাখা নির্বাচন করুন (Branch)", ["সব শাখা (All Branches)"] + branches)
-
-df_branch = df_all if selected_branch == "সব শাখা (All Branches)" else df_all[df_all["Branch"] == selected_branch]
-
-staff_names = ["সব স্টাফ (All Staff)"] + sorted(df_branch["Field Officer Name"].dropna().unique().tolist())
-selected_staff_name = f2.selectbox("Field Officer Name নির্বাচন করুন", staff_names)
-
-if selected_staff_name == "সব স্টাফ (All Staff)":
-    df_view = df_branch.copy()
-    scope_title = f"{selected_branch} — সব স্টাফ"
-else:
-    df_view = df_branch[df_branch["Field Officer Name"] == selected_staff_name].copy()
-    scope_title = f"{selected_branch} — {selected_staff_name}"
-
-st.subheader(f"তুলনা চিত্র: {scope_title}")
-
-# -----------------------------
-# 1. Prev vs Curr Summary Table
-# -----------------------------
-mem_prev = df_view["Member_Prev"].sum()
-mem_curr = df_view["Member_Curr"].sum()
-sav_prev = df_view["Savings_Prev"].sum()
-sav_curr = df_view["Savings_Curr"].sum()
-loan_prev = df_view["Loan_Prev"].sum()
-loan_curr = df_view["Loan_Curr"].sum()
-due_curr = df_view["Total_Due_Curr"].sum()
-otr_curr = df_view["OTR_Curr"].mean()
-par_curr = df_view["PAR_Curr"].mean()
-
-summary_comp = pd.DataFrame([
-    {"Metric": "Member", "Prev": mem_prev, "Curr": mem_curr, "Diff": mem_curr - mem_prev, "Status": "বৃদ্ধি" if mem_curr >= mem_prev else "হ্রাস"},
-    {"Metric": "Savings", "Prev": sav_prev, "Curr": sav_curr, "Diff": sav_curr - sav_prev, "Status": "বৃদ্ধি" if sav_curr >= sav_prev else "হ্রাস"},
-    {"Metric": "Loan Outstanding", "Prev": loan_prev, "Curr": loan_curr, "Diff": loan_curr - loan_prev, "Status": "বৃদ্ধি" if loan_curr >= loan_prev else "হ্রাস"},
-    {"Metric": "Total Due Current", "Prev": np.nan, "Curr": due_curr, "Diff": np.nan, "Status": "মনিটর করুন"},
-    {"Metric": "OTR Curr (Avg %)", "Prev": 100.0, "Curr": otr_curr, "Diff": otr_curr - 100.0, "Status": "ঘাটতি (vs 100%)" if otr_curr < 100 else "লক্ষ্য পূরণ"},
-    {"Metric": "PAR Curr (Avg %)", "Prev": np.nan, "Curr": par_curr, "Diff": par_curr, "Status": "উচ্চ ঝুঁকি" if par_curr > 20 else "নিয়ন্ত্রণে"},
-])
-
-st.markdown("### ১. পূর্ববর্তী বনাম বর্তমান মাস (সিলেক্টেড শাখা/স্টাফ)")
-st.dataframe(style_diff(summary_comp, ["Diff"]), use_container_width=True)
-
-# -----------------------------
-# 2. Staff Breakdown Table
-# -----------------------------
-st.markdown("### ২. Field Officer Name অনুযায়ী বিস্তারিত তুলনা")
-cols_show = [
-    "Branch", "FO_Code", "Field Officer Name",
-    "Member_Prev", "Member_Curr", "Member_Diff",
-    "Savings_Prev", "Savings_Curr", "Savings_Diff", "Savings_Growth_%",
-    "Loan_Prev", "Loan_Curr", "Loan_Diff",
-    "Total_Due_Curr", "OTR_Curr", "PAR_Curr", "OTR_Gap_pp", "Action_Plan",
-]
-st.dataframe(
-    style_diff(df_view[cols_show], ["Member_Diff", "Savings_Diff", "Savings_Growth_%", "Loan_Diff", "OTR_Gap_pp"]),
-    use_container_width=True,
-    column_config={
-        "Total_Due_Curr": st.column_config.NumberColumn("Total Due Current", format="%.2f"),
-        "OTR_Curr": st.column_config.NumberColumn("OTR Curr (%)", format="%.2f"),
-        "PAR_Curr": st.column_config.NumberColumn("PAR Curr (%)", format="%.2f"),
-    },
-)
-
-# -----------------------------
-# 3. ML Risk & Stress Prediction
-# -----------------------------
-st.markdown("### ৩. Scikit-learn / XGBoost — ঝুঁকি ও লক্ষ্য পূর্বাভাস")
-feat_cols = ["Member_Curr", "Savings_Curr", "Loan_Curr", "Total_Due_Curr", "OTR_Curr", "PAR_Curr"]
-ml_data = df_branch[feat_cols].dropna()
-
-if len(ml_data) >= 4:
-    y_reg = (100.0 - ml_data["OTR_Curr"]) + ml_data["PAR_Curr"] * 0.5
-    y_clf = ((ml_data["OTR_Curr"] < 88) | (ml_data["PAR_Curr"] > 25)).astype(int)
-
-    model_name = st.selectbox("অ্যালগরিদম", ["RandomForest"] + (["XGBoost"] if HAS_XGB else []))
-    if model_name == "XGBoost" and HAS_XGB:
-        reg = XGBRegressor(n_estimators=50, max_depth=3, random_state=42)
-        clf = XGBClassifier(n_estimators=50, max_depth=3, eval_metric="logloss", random_state=42)
-    else:
-        reg = RandomForestRegressor(n_estimators=100, random_state=42)
-        clf = RandomForestClassifier(n_estimators=100, random_state=42)
-
-    reg_pipe = Pipeline([("scaler", StandardScaler()), ("model", reg)]).fit(ml_data, y_reg)
-    pred_df = df_branch.loc[ml_data.index, ["Branch", "FO_Code", "Field Officer Name", "OTR_Curr", "PAR_Curr", "Action_Plan"]].copy()
-    pred_df["Stress_Index"] = reg_pipe.predict(ml_data)
-    if y_clf.nunique() >= 2:
-        clf_pipe = Pipeline([("scaler", StandardScaler()), ("model", clf)]).fit(ml_data, y_clf)
-        pred_df["High_Risk_Prob_%"] = clf_pipe.predict_proba(ml_data)[:, 1] * 100
-
+    # 1. Specific Staff selected
     if selected_staff_name != "সব স্টাফ (All Staff)":
-        pred_df = pred_df[pred_df["Field Officer Name"] == selected_staff_name]
+        row = df_view.iloc[0]
+        code_txt = f" ({row['FO_Code']})" if str(row.get("FO_Code", "")).strip() else ""
+        staff_title = f"**{selected_staff_name}{code_txt}**"
+        lines = [
+            f"#### কর্মীভিত্তিক পরামর্শ — {staff_title} (শাখা: **{row['Branch']}**)",
+            f"- **বর্তমান চিত্র:** OTR **{otr_curr:.2f}%** (লক্ষ্য ১০০% থেকে ঘাটতি **{otr_gap:.2f} pp**), PAR **{par_curr:.2f}%**, Total Due Current **{due_curr:,.2f}**।",
+            f"- **পূর্ববর্তী বনাম বর্তমান:** সদস্য **{mem_diff:+.0f}**, সঞ্চয় **{sav_diff:+,.2f}**, ঋণস্থিতি **{loan_diff:+,.2f}**।",
+        ]
+        if otr_curr < 85:
+            lines.append(
+                f"- **OTR উন্নতির করণীয়:** {staff_title}-এর কিস্তি আদায়ের হার খুব কম; কেন্দ্রভিত্তিক কিস্তির ২ দিন আগে ফোন/ভিজিট রিমাইন্ডার দিন এবং শাখা ব্যবস্থাপকের সাথে যৌথ মাঠ ভিজিট করুন।"
+            )
+        elif otr_curr < 92:
+            lines.append(
+                f"- **OTR উন্নতির করণীয়:** {staff_title}কে অন্তত **৯২%+** OTR-এ নিতে সাপ্তাহিক ওভারডিউ তালিকা আলাদা করে সকালের রুট প্ল্যানে রাখুন।"
+            )
+        else:
+            lines.append(
+                f"- **OTR ধরে রাখার করণীয়:** {staff_title} ভালো অবস্থানে আছেন; এই ধারাবাহিকতা বজায় রেখে নতুন সদস্যের মান যাচাই করুন।"
+            )
 
-    st.dataframe(pred_df.sort_values("Stress_Index", ascending=False), use_container_width=True)
+        if par_curr > 25:
+            lines.append(
+                f"- **PAR কমানোর করণীয়:** {staff_title}-এর PAR ঝুঁকিপূর্ণ; মেয়াদোত্তীর্ণ ও চলমান বকেয়া আলাদা করে ১৫ দিনের বিশেষ রিকভারি ড্রাইভ ও অভিভাবক/কেন্দ্র কমিটির মাধ্যমে ফলোআপ করুন।"
+            )
+        elif par_curr > 15:
+            lines.append(
+                f"- **PAR কমানোর করণীয়:** {staff_title} যেন ২০%-এর নিচে নামতে পারেন সেজন্য নতুন ঋণ ছাড়ার আগে কিস্তি শৃঙ্খলা যাচাই করুন।"
+            )
 
-# -----------------------------
-# 4. Summary & LLM
-# -----------------------------
-st.markdown("### ৪. ঘাটতির করণীয় ও ভবিষ্যৎ পরিকল্পনা সামারি")
-api_key = os.getenv("GEMINI_API_KEY", "")
-if st.button("Gemini দিয়ে সামারি তৈরি করুন"):
-    if HAS_GENAI and api_key:
-        client = genai.Client(api_key=api_key)
-        prompt = (
-            f"নির্বাচিত স্কোপ: {scope_title}\n"
-            f"সামারি:\n{summary_comp.to_csv(index=False)}\n"
-            f"বিস্তারিত:\n{df_view[cols_show].to_csv(index=False)}\n"
-            "বাংলায় পূর্ববর্তী বনাম বর্তমান মাসের তুলনা, অর্জনের ঘাটতি, এবং পরবর্তী মাসের করণীয় ও ভবিষ্যৎ পরিকল্পনা লিখুন।"
-        )
-        st.markdown(client.models.generate_content(model="gemini-2.5-flash", contents=prompt).text)
-    else:
-        otr_gap = round(100.0 - otr_curr, 2) if pd.notna(otr_curr) else 0.0
-        st.markdown(
-            f"- **{scope_title}**-এর গড় **OTR Curr {otr_curr:.2f}%** (ঘাটতি **{otr_gap:.2f} pp**); সাপ্তাহিক কিস্তি ফলোআপ ও প্রাক-রিমাইন্ডার বাড়ান।\n"
-            f"- গড় **PAR Curr {par_curr:.2f}%** ও **Total Due Current {due_curr:,.2f}** কমাতে মেয়াদোত্তীর্ণ ঋণের আলাদা রিকভারি ক্যাম্প করুন।\n"
-            f"- সঞ্চয় প্রবৃদ্ধি (**{sav_curr - sav_prev:+,.2f}**) ধরে রেখে ঋণস্থিতি বৃদ্ধির সাথে সামঞ্জস্য রাখুন।"
-        )
-
-# -----------------------------
-# 5. Export
-# -----------------------------
-out_buf = io.BytesIO()
-with pd.ExcelWriter(out_buf, engine="openpyxl") as writer:
-    summary_comp.to_excel(writer, sheet_name="Summary_Comparison", index=False)
-    df_view[cols_show].to_excel(writer, sheet_name="Staff_Comparison", index=False)
-
-st.download_button(
-    label="📥 তুলনামূলক রিপোর্ট (Excel) ডাউনলোড করুন",
-    data=out_buf.getvalue(),
-    file_name="sdi_mom_comparison.xlsx",
-    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-)
+        if loan_diff > 0 and sav_diff < loan_diff * 0.25:
+            lines.append(
+                f"- **সঞ্চয় ও ঋণ ভারসাম্য:** {staff_title}-এর ঋণস্থিতি বৃদ্ধির তুলনায় সঞ্চয় প্রবৃদ্ধি কম; নিয়মিত সঞ্চয় আদায় ও সদস্য ধরে রাখার ওপর জোর দিন।"
+            )
+        lines.append(
+            f"- **ভবিষ্যৎ পরিকল্পনা (পরবর্তী মাস):** {staff_title}-এর জন্য লক্ষ্য নির্

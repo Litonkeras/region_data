@@ -208,7 +208,7 @@ def parse_uploaded_file(uploaded_file) -> tuple[pd.DataFrame, dict]:
     meta = {
         "file_name": uploaded_file.name,
         "size_kb": round(len(raw) / 1024, 2),
-        "format": name.split(".")[-1].upper(),
+        "format": name.split(".")[-1].upper() if "." in name else "FILE",
     }
 
     if name.endswith((".html", ".htm")) or (name.endswith(".xls") and is_html_content(raw)):
@@ -222,9 +222,13 @@ def parse_uploaded_file(uploaded_file) -> tuple[pd.DataFrame, dict]:
         df = pd.read_csv(io.BytesIO(raw))
         meta["sheets"] = ["CSV"]
         mapped = map_dataframe_columns(df)
-        if not mapped.empty:
+        has_named = any(
+            k in [str(c).strip().lower() for c in df.columns]
+            for k in ("fo_name", "field officer name", "member_curr", "savings_curr", "loan_curr", "due_curr")
+        )
+        if has_named and not mapped.empty:
             return mapped, meta
-        raise ValueError("CSV ফাইলে ডেটা পাওয়া যায়নি।")
+        raise ValueError("CSV ফাইলে মাইক্রোক্রেডিট কলাম মেলেনি (প্রিভিউ মোডে দেখানো হবে)।")
 
     if name.endswith((".xlsx", ".xls")):
         engine = "openpyxl" if name.endswith(".xlsx") else "xlrd"
@@ -235,7 +239,7 @@ def parse_uploaded_file(uploaded_file) -> tuple[pd.DataFrame, dict]:
             mapped = map_dataframe_columns(df)
             has_named = any(
                 k in [str(c).strip().lower() for c in df.columns]
-                for k in ("fo_name", "field officer name", "member_curr", "savings_curr", "loan_curr")
+                for k in ("fo_name", "field officer name", "member_curr", "savings_curr", "loan_curr", "due_curr")
             )
             if has_named and not mapped.empty:
                 meta["active_sheet"] = sheet
@@ -247,11 +251,7 @@ def parse_uploaded_file(uploaded_file) -> tuple[pd.DataFrame, dict]:
                 meta["active_sheet"] = sheet
                 return pos_df, meta
 
-        first_df = pd.read_excel(xls, sheet_name=xls.sheet_names[0])
-        if not first_df.empty:
-            meta["active_sheet"] = xls.sheet_names[0]
-            return map_dataframe_columns(first_df), meta
-        raise ValueError("Excel শিটে মানানসই ডেটা কলাম পাওয়া যায়নি।")
+        raise ValueError("Excel শিটে মাইক্রোক্রেডিট কলাম মেলেনি (প্রিভিউ মোডে দেখানো হবে)।")
 
     if name.endswith(".pdf"):
         import pdfplumber
@@ -266,9 +266,49 @@ def parse_uploaded_file(uploaded_file) -> tuple[pd.DataFrame, dict]:
                             records.append(rec)
         if records:
             return pd.DataFrame(records), meta
-        raise ValueError("PDF টেবিল থেকে ফিল্ড অফিসারের সারি পড়া যায়নি।")
+        raise ValueError("PDF টেবিল থেকে ফিল্ড অফিসারের সারি পড়া যায়নি (প্রিভিউ মোডে দেখানো হবে)।")
 
-    raise ValueError("অসমর্থিত ফাইল ফরম্যাট।")
+    raise ValueError("মাইক্রোক্রেডিট স্কিমায় পড়ার মতো ফাইল নয় (প্রিভিউ মোডে দেখানো হবে)।")
+
+
+def render_universal_preview(uploaded_file):
+    name = uploaded_file.name.lower()
+    raw = uploaded_file.getvalue()
+
+    st.subheader("০.১ ফাইলের মূল কন্টেন্ট প্রিভিউ (Universal Viewer)")
+    if name.endswith((".png", ".jpg", ".jpeg", ".webp")):
+        st.image(raw, caption=uploaded_file.name, use_container_width=True)
+    elif name.endswith((".txt", ".md", ".log", ".json", ".html", ".htm")):
+        text = raw.decode("utf-8", errors="replace")
+        st.text_area("ফাইলের কন্টেন্ট", value=text[:20000], height=300)
+    elif name.endswith(".csv"):
+        try:
+            df_raw = pd.read_csv(io.BytesIO(raw))
+            st.dataframe(df_raw.head(50), use_container_width=True, hide_index=True)
+        except Exception:
+            st.text_area("CSV কন্টেন্ট", value=raw.decode("utf-8", errors="replace")[:20000], height=260)
+    elif name.endswith((".xlsx", ".xls")):
+        try:
+            engine = "openpyxl" if name.endswith(".xlsx") else "xlrd"
+            xls = pd.ExcelFile(io.BytesIO(raw), engine=engine)
+            sheet = st.selectbox("শিট নির্বাচন করুন", xls.sheet_names, key="preview_sheet_sel")
+            df_raw = pd.read_excel(xls, sheet_name=sheet)
+            st.dataframe(df_raw.head(50), use_container_width=True, hide_index=True)
+        except Exception as e:
+            st.info(f"Excel প্রিভিউ দেখানো যায়নি: {e}")
+    elif name.endswith(".pdf"):
+        try:
+            import pdfplumber
+            with pdfplumber.open(io.BytesIO(raw)) as pdf:
+                pages_text = "\n\n".join(
+                    f"--- Page {i + 1} ---\n{(p.extract_text() or '').strip()}"
+                    for i, p in enumerate(pdf.pages[:5])
+                )
+            st.text_area("PDF টেক্সট প্রিভিউ (প্রথম ৫ পৃষ্ঠা)", value=pages_text[:20000], height=300)
+        except Exception as e:
+            st.info(f"PDF প্রিভিউ দেখানো যায়নি: {e}")
+    else:
+        st.info("এই ফাইল ফরম্যাটের সরাসরি প্রিভিউ নেই; মেটাডেটা ও ডাউনলোড সংরক্ষিত আছে।")
 
 
 def apply_editor_delta(base_df: pd.DataFrame, editor_state: dict | None) -> pd.DataFrame:
@@ -658,6 +698,8 @@ if "upload_status" not in st.session_state:
     st.session_state.upload_status = None
 if "edit_audit_log" not in st.session_state:
     st.session_state.edit_audit_log = []
+if "preview_file_obj" not in st.session_state:
+    st.session_state.preview_file_obj = None
 
 st.title("📊 Periodical Progress AI Dashboard")
 
@@ -665,20 +707,21 @@ st.title("📊 Periodical Progress AI Dashboard")
 u_col, s_col = st.columns([2, 1])
 with u_col:
     uploaded = st.file_uploader(
-        "ফাইল আপলোড করুন (.xls / HTML-xls / .xlsx / .csv / .pdf / .html)",
-        type=["xls", "xlsx", "csv", "pdf", "html", "htm"],
+        "যেকোনো ফাইল আপলোড করুন (.xls / HTML-xls / .xlsx / .csv / .pdf / .html / .txt / .json / ছবি)",
+        type=["xls", "xlsx", "csv", "pdf", "html", "htm", "txt", "md", "log", "json", "png", "jpg", "jpeg", "webp"],
     )
 with s_col:
     snap_file = st.file_uploader("স্ন্যাপশট পুনরুদ্ধার করুন (.json)", type=["json"], key="snapshot_loader")
     if snap_file is not None:
         try:
             payload = json.loads(snap_file.getvalue().decode("utf-8"))
-            st.session_state.active_branch = payload.get("branch") or DEFAULT_BRANCH
-            st.session_state.base_df = enforce_dtypes(pd.DataFrame(payload.get("rows", [])))
-            st.session_state.edit_audit_log = payload.get("audit_log", [])
-            st.session_state.editor_ver += 1
-            append_audit_log("Snapshot Restore", snap_file.name)
-            st.success("স্ন্যাপশট সফলভাবে পুনরুদ্ধার হয়েছে।")
+            if isinstance(payload, dict) and "rows" in payload:
+                st.session_state.active_branch = payload.get("branch") or DEFAULT_BRANCH
+                st.session_state.base_df = enforce_dtypes(pd.DataFrame(payload.get("rows", [])))
+                st.session_state.edit_audit_log = payload.get("audit_log", [])
+                st.session_state.editor_ver += 1
+                append_audit_log("Snapshot Restore", snap_file.name)
+                st.success("স্ন্যাপশট সফলভাবে পুনরুদ্ধার হয়েছে।")
         except Exception as e:
             st.error(f"স্ন্যাপশট পড়া যায়নি: {e}")
 
@@ -692,6 +735,7 @@ if uploaded is not None:
             if meta.get("branch"):
                 st.session_state.active_branch = meta["branch"]
             st.session_state.base_df = clean_parsed
+            st.session_state.preview_file_obj = None
             st.session_state.editor_ver += 1
             meta["rows"] = len(clean_parsed)
             st.session_state.upload_meta = meta
@@ -700,12 +744,24 @@ if uploaded is not None:
             append_audit_log("File Upload", f"{uploaded.name} ({len(clean_parsed)} rows)")
             st.rerun()
         except Exception as e:
-            st.session_state.upload_status = ("error", f"ফাইল পড়তে সমস্যা হয়েছে: {e}")
+            st.session_state.preview_file_obj = uploaded
+            st.session_state.upload_meta = {
+                "file_name": uploaded.name,
+                "size_kb": round(len(uploaded.getvalue()) / 1024, 2),
+                "format": uploaded.name.split(".")[-1].upper() if "." in uploaded.name else "FILE",
+                "reporting_date": None,
+                "rows": 0,
+            }
+            st.session_state.last_uploaded_id = file_id
+            st.session_state.upload_status = ("info", f"`{uploaded.name}` প্রিভিউ মোডে খোলা হয়েছে: {e}")
+            append_audit_log("Preview Upload", uploaded.name)
+            st.rerun()
 else:
     if st.session_state.last_uploaded_id is not None:
         st.session_state.last_uploaded_id = None
         st.session_state.upload_meta = None
         st.session_state.upload_status = None
+        st.session_state.preview_file_obj = None
         st.session_state.active_branch = DEFAULT_BRANCH
         st.session_state.base_df = make_empty_df(3)
         st.session_state.editor_ver += 1
@@ -713,7 +769,12 @@ else:
 
 if st.session_state.upload_status:
     kind, msg = st.session_state.upload_status
-    (st.success if kind == "success" else st.error)(msg)
+    if kind == "success":
+        st.success(msg)
+    elif kind == "info":
+        st.info(msg)
+    else:
+        st.error(msg)
 
 active_branch = st.session_state.active_branch
 editor_key = f"editor_{st.session_state.editor_ver}"
@@ -727,7 +788,11 @@ if st.session_state.upload_meta:
     mc2.metric("ফরম্যাট / সাইজ", f"{m.get('format', '-')} ({m.get('size_kb', 0):.2f} KB)")
     mc3.metric("রিপোর্টিং সময়", m.get("reporting_date") or "-")
     mc4.metric("মোট FO সারি", f"{m.get('rows', 0)}")
-    st.dataframe(st.session_state.base_df.head(5), use_container_width=True, hide_index=True)
+    if st.session_state.preview_file_obj is None:
+        st.dataframe(st.session_state.base_df.head(5), use_container_width=True, hide_index=True)
+
+if st.session_state.preview_file_obj is not None:
+    render_universal_preview(st.session_state.preview_file_obj)
 
 # --- Manual Editable Grid ---
 h_col1, h_col2, h_col3, h_col4 = st.columns([3, 1, 1, 1])

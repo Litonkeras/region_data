@@ -355,11 +355,18 @@ def run_ml_suite(comp: pd.DataFrame) -> pd.DataFrame:
     res = comp[["FO_Code", "FO_Name", "OTR_Curr", "PAR_Curr", "Due_Curr", "Loan_Diff", "Savings_Diff"]].copy()
     n = len(res)
 
+    inactive_mask = (
+        (comp["PAR_Curr"] == 0.0)
+        & (comp["Due_Curr"] == 0.0)
+        & (comp["Loan_Curr"] == 0.0)
+        & (comp["Savings_Curr"] == 0.0)
+    )
     par_risk = np.clip(comp["PAR_Curr"] * 2.5, 0, 45)
-    otr_risk = np.clip((100.0 - comp["OTR_Curr"]) * 1.5, 0, 30)
+    otr_risk = np.where(comp["OTR_Curr"] > 0, np.clip((100.0 - comp["OTR_Curr"]) * 1.5, 0, 30), 0.0)
     due_risk = np.where(comp["Due_Diff"] > 0, 15.0, 0.0)
     drop_risk = np.where((comp["Member_Diff"] < 0) & (comp["Borrower_Diff"] < 0), 10.0, 0.0)
-    res["Risk_Score_0_100"] = np.clip(par_risk + otr_risk + due_risk + drop_risk, 0, 100).round(2)
+    raw_risk = np.clip(par_risk + otr_risk + due_risk + drop_risk, 0, 100)
+    res["Risk_Score_0_100"] = np.where(inactive_mask, 0.0, raw_risk).round(2)
 
     res["Dropout_Alert"] = np.where(
         (comp["Member_Diff"] < 0) & (comp["Borrower_Diff"] < 0),
@@ -467,49 +474,120 @@ def generate_llm_advice(branch_name: str, comp: pd.DataFrame, ml_df: pd.DataFram
     if not has_meaningful_data(comp):
         return "কোনো ফাইল আপলোড করা হয়নি বা সব সেল ফাঁকা আছে। ডেটা আপলোড করুন অথবা ম্যানুয়ালি টাইপ করুন।"
 
-    merged = comp.merge(ml_df[["FO_Code", "Risk_Score_0_100", "Anomaly_Status", "Projected_Next_OTR"]], on="FO_Code", how="left")
-    lines = [
-        f"- {r['FO_Name']} ({r['FO_Code']}): Risk {r['Risk_Score_0_100']:.2f}, Mem {r['Member_Diff']:+.2f} ({r['Member_Ach_%']:.2f}%), "
-        f"Due {r['Due_Diff']:+.2f} ({r['Due_Ach_%']:.2f}%), OTR {r['OTR_Curr']:.2f} (Proj {r['Projected_Next_OTR']:.2f}), PAR {r['PAR_Curr']:.2f}%"
-        for _, r in merged.iterrows()
+    merged = comp.merge(
+        ml_df[["FO_Code", "Risk_Score_0_100", "Anomaly_Status", "Cluster_Group", "Projected_Next_OTR"]],
+        on="FO_Code",
+        how="left",
+    )
+
+    top_par = merged.sort_values("PAR_Curr", ascending=False).iloc[0]
+    top_due = merged.sort_values("Due_Diff", ascending=False).iloc[0]
+    total_due_diff = merged["Due_Diff"].sum()
+    avg_par = merged["PAR_Curr"].mean()
+
+    header_lines = [
+        f"**মিটিং ব্রিফ — {branch_name}:** গড় PAR `{avg_par:.2f}%`, মোট বকেয়া পরিবর্তন `{total_due_diff:+,.2f}`। "
+        f"প্রথম ফোকাস: **{top_par['FO_Name'] or top_par['FO_Code']}** (PAR `{top_par['PAR_Curr']:.2f}%`), "
+        f"বকেয়া বৃদ্ধিতে শীর্ষে **{top_due['FO_Name'] or top_due['FO_Code']}** (`{top_due['Due_Diff']:+,.2f}`)।",
+        "",
     ]
-    prompt_text = "\n".join(lines)
 
     api_key = os.getenv("OPENAI_API_KEY", "").strip()
     if api_key:
         try:
             from openai import OpenAI
             client = OpenAI(api_key=api_key)
+            summary_rows = "\n".join(
+                f"- {r['FO_Name']} ({r['FO_Code']}): Risk {r['Risk_Score_0_100']:.2f}, PAR {r['PAR_Curr']:.2f}%, "
+                f"DueCurr {r['Due_Curr']:.2f}, DueDiff {r['Due_Diff']:+.2f}, MemDiff {r['Member_Diff']:+.0f}, "
+                f"BorDiff {r['Borrower_Diff']:+.0f}, SavDiff {r['Savings_Diff']:+.2f}, LoanDiff {r['Loan_Diff']:+.2f}, "
+                f"OTR {r['OTR_Curr']:.2f} (Proj {r['Projected_Next_OTR']:.2f}), Cluster {r['Cluster_Group']}"
+                for _, r in merged.iterrows()
+            )
             resp = client.chat.completions.create(
                 model="gpt-4o-mini",
                 messages=[
-                    {"role": "system", "content": "আপনি একজন মাইক্রোক্রেডিট রিজিওনাল ম্যানেজার অ্যাসিস্ট্যান্ট। বাংলায় সংক্ষিপ্ত মিটিং ব্রিফ ও করণীয় দিন।"},
-                    {"role": "user", "content": f"ব্রাঞ্চ: {branch_name}\n{prompt_text}\nভবিষ্যতে কী করণীয় ও মিটিং ব্রিফ লিখুন।"},
+                    {
+                        "role": "system",
+                        "content": (
+                            "আপনি একজন অভিজ্ঞ মাইক্রোক্রেডিট রিজিওনাল ম্যানেজার অ্যাসিস্ট্যান্ট। "
+                            "প্রতিটি FO-এর জন্য আগের মতো একঘেয়ে বাক্য না লিখে তার PAR, বকেয়া বৃদ্ধি, সদস্য/ঋণী পরিবর্তন, "
+                            "সঞ্চয়-ঋণ ভারসাম্য ও ক্লাস্টার অনুযায়ী আলাদা, সুনির্দিষ্ট বাংলা পরামর্শ দিন। "
+                            "যাদের PAR 0 এবং বকেয়া 0, তাদের অকারণে ওভারডিউ ভিজিটের পরামর্শ দেবেন না।"
+                        ),
+                    },
+                    {"role": "user", "content": f"ব্রাঞ্চ: {branch_name}\n{summary_rows}"},
                 ],
-                temperature=0.3,
+                temperature=0.4,
             )
-            return resp.choices[0].message.content
+            return "\n".join(header_lines) + resp.choices[0].message.content
         except Exception as e:
-            prefix = f"(LLM কল ব্যর্থ: {e} — অটো-পরামর্শ দেখানো হলো)\n\n"
+            header_lines.append(f"*(LLM কল ব্যর্থ: {e} — ডায়নামিক রুল + ML পরামর্শ দেখানো হলো)*\n")
     else:
-        prefix = "(OPENAI_API_KEY সেট নেই — ML + রুল পরামর্শ দেখানো হলো)\n\n"
+        header_lines.append("*(OPENAI_API_KEY সেট নেই — ডায়নামিক রুল + ML পরামর্শ দেখানো হলো)*\n")
 
-    out = [prefix]
-    for _, r in merged.iterrows():
-        if r["Risk_Score_0_100"] >= 40 or r["Anomaly_Status"] != "স্বাভাবিক":
-            out.append(
-                f"* **{r['FO_Name'] or r['FO_Code']}** (Risk `{r['Risk_Score_0_100']:.2f}`): PAR `{r['PAR_Curr']:.2f}%`, বকেয়া `{r['Due_Diff']:+.2f}` — "
-                f"ওভারডিউ ভিজিট, কিস্তি আদায় ও সাপ্তাহিক ফলো-আপ জোরদার করুন।"
-            )
-        elif r["Member_Diff"] < 0 and r["Borrower_Diff"] < 0:
-            out.append(
-                f"* **{r['FO_Name'] or r['FO_Code']}**: সদস্য ও ঋণী উভয়ই কমেছে — ড্রপআউট কারণ যাচাই করে গ্রুপ মিটিং করুন।"
-            )
-        else:
-            out.append(
-                f"* **{r['FO_Name'] or r['FO_Code']}**: পারফরম্যান্স স্থিতিশীল — সঞ্চয় ও OTR ধরে রাখুন।"
-            )
-    return "\n".join(out)
+    merged_sorted = merged.sort_values(["Risk_Score_0_100", "Due_Curr"], ascending=[False, False])
+    advice_lines = []
+
+    for _, r in merged_sorted.iterrows():
+        name = r["FO_Name"] or r["FO_Code"] or "অজ্ঞাত FO"
+        par = float(r["PAR_Curr"])
+        due_curr = float(r["Due_Curr"])
+        due_diff = float(r["Due_Diff"])
+        mem_diff = float(r["Member_Diff"])
+        bor_diff = float(r["Borrower_Diff"])
+        sav_diff = float(r["Savings_Diff"])
+        loan_diff = float(r["Loan_Diff"])
+        otr_curr = float(r["OTR_Curr"])
+        proj_otr = float(r["Projected_Next_OTR"])
+        risk = float(r["Risk_Score_0_100"])
+        anomaly = r["Anomaly_Status"]
+        cluster = r["Cluster_Group"]
+
+        if par == 0.0 and due_curr == 0.0 and loan_diff == 0.0 and sav_diff == 0.0:
+            if mem_diff < 0 or bor_diff < 0:
+                advice_lines.append(
+                    f"* **{name}** (Risk `{risk:.2f}`, {cluster}): বকেয়া/PAR নেই, তবে সদস্য/ঋণী কমেছে (`{mem_diff:+.0f}`/`{bor_diff:+.0f}`) — "
+                    f"পোর্টফোলিও হ্রাসের কারণ ও ফাইল স্থানান্তর যাচাই করুন।"
+                )
+            else:
+                advice_lines.append(
+                    f"* **{name}** (Risk `{risk:.2f}`, {cluster}): সক্রিয় বকেয়া বা PAR নেই — "
+                    f"নতুন সদস্য/ঋণ বিস্তারের সুযোগ ও ফাইল অ্যাক্টিভেশন স্ট্যাটাস পর্যালোচনা করুন।"
+                )
+            continue
+
+        actions = []
+        if par >= 30.0 or risk >= 85.0:
+            actions.append("BM-সহ জরুরি জয়েন্ট ফিল্ড ভিজিট ও কেস-ভিত্তিক রিকাভারি প্ল্যান")
+        elif par >= 15.0:
+            actions.append("মেয়াদোত্তীর্ণ লোন বয়সভিত্তিক ভাগ করে সাপ্তাহিক আদায় লক্ষ্য নির্ধারণ")
+
+        if due_diff >= 2_000_000:
+            actions.append(f"বকেয়া লাফিয়ে বেড়েছে (`{due_diff:+,.2f}`) — বড় অঙ্কের কিস্তি/সেটেলমেন্ট ফলো-আপ")
+        elif due_diff > 0:
+            actions.append(f"বকেয়া বৃদ্ধি (`{due_diff:+,.2f}`) ঠেকাতে কিস্তির দিনেই প্রাক-রিমাইন্ডার")
+
+        if mem_diff < 0 and bor_diff < 0:
+            actions.append("সদস্য ও ঋণী উভয়ই কমেছে — গ্রুপ মিটিং ও ড্রপআউট কারণ নথিভুক্তি")
+        elif loan_diff > 0 and sav_diff < 0:
+            actions.append("ঋণ বাড়লেও সঞ্চয় কমেছে — সঞ্চয় জমার শৃঙ্খলা ও লোন-টু-সেভিংস অনুপাত যাচাই")
+
+        if anomaly != "স্বাভাবিক" and not actions:
+            actions.append(f"ML আউটলায়ার ({cluster}) — ডিসবার্সমেন্ট ও কালেকশন এন্ট্রিতে ক্রস-চেক")
+
+        if proj_otr < otr_curr - 5 and otr_curr > 0:
+            actions.append(f"পরবর্তী OTR `{proj_otr:.2f}%`-এ নামার ইঙ্গিত — ওভারডিউ ক্লিয়ারেন্সে জোর")
+
+        if not actions:
+            actions.append(f"OTR `{otr_curr:.2f}%` মোটামুটি ঠিক আছে — বিদ্যমান আদায় গতি ধরে রাখুন")
+
+        action_text = " + ".join(actions[:2])
+        advice_lines.append(
+            f"* **{name}** (Risk `{risk:.2f}`, {cluster}): PAR `{par:.2f}%`, বকেয়া `{due_diff:+,.2f}` — {action_text}।"
+        )
+
+    return "\n".join(header_lines + advice_lines)
 
 
 def build_excel_export(branch_name: str, working_df: pd.DataFrame, comp: pd.DataFrame, due_df: pd.DataFrame, ml_df: pd.DataFrame, audit_df: pd.DataFrame) -> bytes | None:

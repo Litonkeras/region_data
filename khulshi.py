@@ -26,12 +26,15 @@ st.set_page_config(
 )
 st.title("📊 SDI শাখা ও স্টাফভিত্তিক পূর্ববর্তী বনাম বর্তমান মাস তুলনা")
 
+DEFAULT_OTR_PREV = 100.0
+DEFAULT_PAR_PREV = 0.0
+
 MANUAL_DEFAULTS = {
     "Member Balance": ("476", "484"),
     "Savings Balance": ("4005185", "4114722"),
     "Loan Outstanding": ("20629769.37", "20641123.35"),
-    "OTR": ("100", "76.41"),
-    "PAR": ("", "37.34"),
+    "OTR": (str(DEFAULT_OTR_PREV), "76.41"),
+    "PAR": (str(DEFAULT_PAR_PREV), "37.34"),
 }
 
 CORE_COLUMN_ALIASES = {
@@ -40,8 +43,8 @@ CORE_COLUMN_ALIASES = {
     "Member_Balance": ["memberbalance", "membercurr", "currmember", "member", "activemember", "memberprev", "prevmember"],
     "Savings_Balance": ["savingsbalance", "savingscurr", "currsavings", "savings", "savingsprev", "prevsavings"],
     "Loan_Outstanding": ["loanoutstanding", "loancurr", "outstanding", "loan", "principaloutstanding", "loanprev", "prevloan"],
-    "OTR": ["otr", "otrcurr", "ontimerecovery", "otrpercent"],
-    "PAR": ["par", "parcurr", "portfolioatrisk", "parpercent"],
+    "OTR_Curr": ["otr", "otrcurr", "ontimerecovery", "otrpercent"],
+    "PAR_Curr": ["par", "parcurr", "portfolioatrisk", "parpercent"],
 }
 
 DUE_COLUMN_ALIASES = {
@@ -407,8 +410,13 @@ def extract_core_and_due_frames(raw_df: pd.DataFrame, branch_label: str) -> tupl
     member_bal = clean_num(CORE_COLUMN_ALIASES["Member_Balance"])
     savings_bal = clean_num(CORE_COLUMN_ALIASES["Savings_Balance"])
     loan_out = clean_num(CORE_COLUMN_ALIASES["Loan_Outstanding"])
-    otr_ser = clean_num(CORE_COLUMN_ALIASES["OTR"])
-    par_ser = clean_num(CORE_COLUMN_ALIASES["PAR"])
+
+    # OTR Prev = 100.0, PAR Prev = 0.0 (বাই ডিফল্ট); Curr মান ফাইল থেকে
+    otr_curr = clean_num(CORE_COLUMN_ALIASES["OTR_Curr"])
+    par_curr = clean_num(CORE_COLUMN_ALIASES["PAR_Curr"])
+
+    otr_prev = pd.Series([DEFAULT_OTR_PREV] * n_rows, index=range(n_rows), dtype="float64")
+    par_prev = pd.Series([DEFAULT_PAR_PREV] * n_rows, index=range(n_rows), dtype="float64")
 
     due_prev = clean_num(DUE_COLUMN_ALIASES["Due_Prev"])
     due_curr = clean_num(DUE_COLUMN_ALIASES["Due_Curr"])
@@ -421,8 +429,12 @@ def extract_core_and_due_frames(raw_df: pd.DataFrame, branch_label: str) -> tupl
         "Member Balance": member_bal,
         "Savings Balance": savings_bal,
         "Loan Outstanding": loan_out,
-        "OTR": otr_ser,
-        "PAR": par_ser,
+        "OTR Prev": otr_prev,
+        "OTR Curr": otr_curr,
+        "OTR Diff": (otr_curr - otr_prev).round(2),
+        "PAR Prev": par_prev,
+        "PAR Curr": par_curr,
+        "PAR Diff": (par_curr - par_prev).round(2),
     })
 
     due_df = pd.DataFrame({
@@ -436,7 +448,7 @@ def extract_core_and_due_frames(raw_df: pd.DataFrame, branch_label: str) -> tupl
     due_df["Due Diff"] = (due_df["Due Curr"] - due_df["Due Prev"]).round(2)
 
     core_keep = (
-        core_df[["Member Balance", "Savings Balance", "Loan Outstanding", "OTR", "PAR"]].notna().any(axis=1)
+        core_df[["Member Balance", "Savings Balance", "Loan Outstanding", "OTR Curr", "PAR Curr"]].notna().any(axis=1)
         | (core_df["Loan No"] != "")
         | (core_df["Borrower No"] != "")
     )
@@ -557,13 +569,15 @@ def build_core_summary(core_df: pd.DataFrame, scope_title: str) -> str:
     member_val = float(unique_borrowers) if pd.notna(unique_borrowers) and unique_borrowers > 0 else core_df["Member Balance"].sum(min_count=1)
     sav_val = core_df["Savings Balance"].sum(min_count=1)
     loan_val = core_df["Loan Outstanding"].sum(min_count=1)
-    otr_avg = core_df["OTR"].mean()
-    par_avg = core_df["PAR"].mean()
+    otr_avg = core_df["OTR Curr"].mean()
+    otr_diff_avg = (otr_avg - DEFAULT_OTR_PREV) if pd.notna(otr_avg) else np.nan
+    par_avg = core_df["PAR Curr"].mean()
+    par_diff_avg = (par_avg - DEFAULT_PAR_PREV) if pd.notna(par_avg) else np.nan
 
     lines = [
         f"#### সারসংক্ষেপ — **{scope_title}**",
         f"- **সদস্য (Unique Borrower / Balance):** **{fmt2(member_val)}**, **সঞ্চয় স্থিতি:** **{fmt2(sav_val)}**, **ঋণস্থিতি:** **{fmt2(loan_val)}**।",
-        f"- **গড় OTR:** **{fmt2(otr_avg)}%**, **গড় PAR:** **{fmt2(par_avg)}%**।",
+        f"- **OTR (Prev {DEFAULT_OTR_PREV:.0f}% → Curr):** **{fmt2(otr_avg)}%** (**{otr_diff_avg:+.2f} pp**), **PAR (Prev {DEFAULT_PAR_PREV:.0f}% → Curr):** **{fmt2(par_avg)}%** (**{par_diff_avg:+.2f} pp**)।",
     ]
     if pd.notna(otr_avg) and otr_avg < 85:
         lines.append("- **করণীয়:** OTR কম; কেন্দ্রভিত্তিক আগাম ফলোআপ ও যৌথ মাঠ তদারকি জোরদার করুন।")
@@ -573,15 +587,15 @@ def build_core_summary(core_df: pd.DataFrame, scope_title: str) -> str:
 
 
 def train_otr_predictor(df: pd.DataFrame):
-    features = ["Member Balance", "Savings Balance", "Loan Outstanding", "PAR"]
-    valid = df.dropna(subset=features + ["OTR"])
+    features = ["Member Balance", "Savings Balance", "Loan Outstanding", "PAR Curr"]
+    valid = df.dropna(subset=features + ["OTR Curr"])
     if len(valid) < 8:
         return None
     model = Pipeline([
         ("scaler", StandardScaler()),
         ("rf", RandomForestRegressor(n_estimators=120, random_state=42)),
     ])
-    model.fit(valid[features], valid["OTR"])
+    model.fit(valid[features], valid["OTR Curr"])
     return model
 
 
@@ -643,17 +657,20 @@ tab_core, tab_due = st.tabs([
 ])
 
 with tab_core:
-    st.dataframe(core_view, use_container_width=True)
+    st.dataframe(
+        style_diff(core_view, ["OTR Diff", "PAR Diff"], inverse_cols={"PAR Diff"}),
+        use_container_width=True,
+    )
 
     predictor = train_otr_predictor(core_combined)
-    feat_cols = ["Member Balance", "Savings Balance", "Loan Outstanding", "PAR"]
+    feat_cols = ["Member Balance", "Savings Balance", "Loan Outstanding", "PAR Curr"]
     if predictor is not None:
         pred_df = core_view.dropna(subset=feat_cols).copy()
         if not pred_df.empty:
             pred_df["Predicted OTR"] = predictor.predict(pred_df[feat_cols]).round(2)
             st.subheader("ML সম্ভাব্য OTR পূর্বাভাস")
             st.dataframe(
-                pred_df[["Branch", "Field Officer", "Borrower No", "Loan No", "OTR", "Predicted OTR", "PAR"]],
+                pred_df[["Branch", "Field Officer", "Borrower No", "Loan No", "OTR Curr", "Predicted OTR", "PAR Curr"]],
                 use_container_width=True,
             )
 

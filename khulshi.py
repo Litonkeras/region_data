@@ -53,6 +53,24 @@ def find_col(df: pd.DataFrame, candidates: list[str]) -> str | None:
     return None
 
 
+def split_due_otr_par_from_line(line: str):
+    """
+    লাইনের শেষ থেকে Total Due Current, OTR Curr এবং PAR Curr আলাদা করে।
+    উদাহরণ: ... 1,532,019.76 90.34 17.76
+    """
+    m = re.search(
+        r"(?P<due>\d[\d,]*\.\d{2})\s+(?P<otr>\d{1,3}\.\d{2})\s+(?P<par>\d{1,3}\.\d{2})\s*$",
+        line.strip(),
+    )
+    if not m:
+        return np.nan, np.nan, np.nan, line
+    total_due_curr = to_num(m.group("due"))
+    otr_curr = float(m.group("otr"))
+    par_curr = float(m.group("par"))
+    prefix = line[: m.start()].strip()
+    return total_due_curr, otr_curr, par_curr, prefix
+
+
 def parse_sdi_pdf(file_bytes: bytes, file_name: str) -> tuple[dict, pd.DataFrame]:
     with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
         text = "\n".join(p.extract_text() or "" for p in pdf.pages)
@@ -66,7 +84,6 @@ def parse_sdi_pdf(file_bytes: bytes, file_name: str) -> tuple[dict, pd.DataFrame
     lines = [re.sub(r"\s+", " ", ln).strip() for ln in text.splitlines() if ln.strip()]
     fo_rows = []
 
-    # Flexible match for SL. No., Field officer Code, Field officer Name, Member Curr/Prev, and numeric columns
     fo_pattern = re.compile(
         r"^(?:\d+\s+)?(\d{3,6})\s+(.+?)\s+(\d+)\s+(\d+)\s+(-?\d[\d,\.\s-]*)$"
     )
@@ -81,13 +98,18 @@ def parse_sdi_pdf(file_bytes: bytes, file_name: str) -> tuple[dict, pd.DataFrame
             if not clean_name or re.fullmatch(r"[\d\W]+", clean_name):
                 continue
 
-            nums = [to_num(x) for x in re.findall(r"-?\d[\d,\.]*", rest)]
+            total_due_curr, otr, par, _ = split_due_otr_par_from_line(ln)
+            nums = [to_num(x) for x in re.findall(r"\d[\d,]*\.\d{2}|\d+", rest)]
             nums = [x for x in nums if not np.isnan(x)]
-            if len(nums) < 4:
-                continue
 
-            otr = nums[-2] if len(nums) >= 2 else np.nan
-            par = nums[-1] if len(nums) >= 1 else np.nan
+            if np.isnan(otr) and len(nums) >= 2:
+                otr = nums[-2]
+            if np.isnan(par) and len(nums) >= 1:
+                par = nums[-1]
+            if np.isnan(total_due_curr) and len(nums) >= 3:
+                candidate_due = nums[-3]
+                if candidate_due < 100_000_000:
+                    total_due_curr = candidate_due
 
             fo_rows.append({
                 "Branch": branch_name,
@@ -101,7 +123,7 @@ def parse_sdi_pdf(file_bytes: bytes, file_name: str) -> tuple[dict, pd.DataFrame
                 "Savings_Curr": nums[3] if len(nums) > 3 else np.nan,
                 "Loan_Prev": nums[4] if len(nums) > 4 else np.nan,
                 "Loan_Curr": nums[5] if len(nums) > 5 else np.nan,
-                "Total_Due_Curr": nums[-3] if len(nums) >= 3 else np.nan,
+                "Total_Due_Curr": total_due_curr,
                 "OTR_Curr": otr,
                 "PAR_Curr": par,
             })
@@ -110,12 +132,42 @@ def parse_sdi_pdf(file_bytes: bytes, file_name: str) -> tuple[dict, pd.DataFrame
     return {"Branch": branch_name, "Period": period}, df_fo
 
 
+def read_tabular_dataframe(file_bytes: bytes, file_name: str) -> pd.DataFrame:
+    name_lower = file_name.lower()
+
+    if name_lower.endswith(".csv"):
+        return pd.read_csv(io.BytesIO(file_bytes))
+    if name_lower.endswith(".tsv"):
+        return pd.read_csv(io.BytesIO(file_bytes), sep="\t")
+
+    engine = "openpyxl" if name_lower.endswith(".xlsx") else None
+    try:
+        xl = pd.ExcelFile(io.BytesIO(file_bytes), engine=engine)
+        return xl.parse(xl.sheet_names[0])
+    except Exception as exc:
+        # Fallback 1: HTML/XML exported as .xls/.xlsx
+        try:
+            tables = pd.read_html(io.BytesIO(file_bytes))
+            if tables:
+                return tables[0]
+        except Exception:
+            pass
+
+        # Fallback 2: Delimited text disguised as Excel
+        try:
+            return pd.read_csv(io.BytesIO(file_bytes), sep=None, engine="python")
+        except Exception:
+            st.error(
+                f"`{file_name}` ফাইলটি পড়া যায়নি ({exc})। "
+                "ফাইলটি পাসওয়ার্ড-লকড, ক্ষতিগ্রস্ত বা পুরোনো .xls হলে CSV/XLSX হিসেবে সেভ করে আবার আপলোড করুন।"
+            )
+            return pd.DataFrame()
+
+
 def parse_tabular_file(file_bytes: bytes, file_name: str) -> pd.DataFrame:
-    if file_name.lower().endswith(".csv"):
-        df = pd.read_csv(io.BytesIO(file_bytes))
-    else:
-        xl = pd.ExcelFile(io.BytesIO(file_bytes))
-        df = xl.parse(xl.sheet_names[0])
+    df = read_tabular_dataframe(file_bytes, file_name)
+    if df.empty:
+        return pd.DataFrame()
 
     df.columns = [str(c).strip() for c in df.columns]
     col_branch = find_col(df, ["branch", "branchname"])
@@ -197,7 +249,7 @@ def style_diff(df: pd.DataFrame, cols: list[str]):
 # -----------------------------
 uploaded_files = st.sidebar.file_uploader(
     "এক বা একাধিক PDF / Excel / CSV ফাইল আপলোড করুন",
-    type=["pdf", "xlsx", "xls", "csv"],
+    type=["pdf", "xlsx", "xls", "csv", "tsv"],
     accept_multiple_files=True,
 )
 
@@ -259,9 +311,9 @@ summary_comp = pd.DataFrame([
     {"Metric": "Member", "Prev": mem_prev, "Curr": mem_curr, "Diff": mem_curr - mem_prev, "Status": "বৃদ্ধি" if mem_curr >= mem_prev else "হ্রাস"},
     {"Metric": "Savings", "Prev": sav_prev, "Curr": sav_curr, "Diff": sav_curr - sav_prev, "Status": "বৃদ্ধি" if sav_curr >= sav_prev else "হ্রাস"},
     {"Metric": "Loan Outstanding", "Prev": loan_prev, "Curr": loan_curr, "Diff": loan_curr - loan_prev, "Status": "বৃদ্ধি" if loan_curr >= loan_prev else "হ্রাস"},
-    {"Metric": "Total Due (Curr)", "Prev": np.nan, "Curr": due_curr, "Diff": np.nan, "Status": "মনিটর করুন"},
-    {"Metric": "OTR (Avg %)", "Prev": 100.0, "Curr": otr_curr, "Diff": otr_curr - 100.0, "Status": "ঘাটতি (vs 100%)" if otr_curr < 100 else "লক্ষ্য পূরণ"},
-    {"Metric": "PAR (Avg %)", "Prev": np.nan, "Curr": par_curr, "Diff": par_curr, "Status": "উচ্চ ঝুঁকি" if par_curr > 20 else "নিয়ন্ত্রণে"},
+    {"Metric": "Total Due Current", "Prev": np.nan, "Curr": due_curr, "Diff": np.nan, "Status": "মনিটর করুন"},
+    {"Metric": "OTR Curr (Avg %)", "Prev": 100.0, "Curr": otr_curr, "Diff": otr_curr - 100.0, "Status": "ঘাটতি (vs 100%)" if otr_curr < 100 else "লক্ষ্য পূরণ"},
+    {"Metric": "PAR Curr (Avg %)", "Prev": np.nan, "Curr": par_curr, "Diff": par_curr, "Status": "উচ্চ ঝুঁকি" if par_curr > 20 else "নিয়ন্ত্রণে"},
 ])
 
 st.markdown("### ১. পূর্ববর্তী বনাম বর্তমান মাস (সিলেক্টেড শাখা/স্টাফ)")
@@ -275,12 +327,17 @@ cols_show = [
     "Branch", "FO_Code", "Field Officer Name",
     "Member_Prev", "Member_Curr", "Member_Diff",
     "Savings_Prev", "Savings_Curr", "Savings_Diff", "Savings_Growth_%",
-    "Loan_Prev", "Loan_Curr", "Loan_Diff", "Total_Due_Curr",
-    "OTR_Curr", "OTR_Gap_pp", "PAR_Curr", "Action_Plan",
+    "Loan_Prev", "Loan_Curr", "Loan_Diff",
+    "Total_Due_Curr", "OTR_Curr", "PAR_Curr", "OTR_Gap_pp", "Action_Plan",
 ]
 st.dataframe(
     style_diff(df_view[cols_show], ["Member_Diff", "Savings_Diff", "Savings_Growth_%", "Loan_Diff", "OTR_Gap_pp"]),
     use_container_width=True,
+    column_config={
+        "Total_Due_Curr": st.column_config.NumberColumn("Total Due Current", format="%.2f"),
+        "OTR_Curr": st.column_config.NumberColumn("OTR Curr (%)", format="%.2f"),
+        "PAR_Curr": st.column_config.NumberColumn("PAR Curr (%)", format="%.2f"),
+    },
 )
 
 # -----------------------------
@@ -332,7 +389,22 @@ if st.button("Gemini দিয়ে সামারি তৈরি করু�
     else:
         otr_gap = round(100.0 - otr_curr, 2) if pd.notna(otr_curr) else 0.0
         st.markdown(
-            f"- **{scope_title}**-এর গড় **OTR {otr_curr:.2f}%** (ঘাটতি **{otr_gap:.2f} pp**); সাপ্তাহিক কিস্তি ফলোআপ ও প্রাক-রিমাইন্ডার বাড়ান।\n"
-            f"- গড় **PAR {par_curr:.2f}%** ও মোট বকেয়া **{due_curr:,.2f}** কমাতে মেয়াদোত্তীর্ণ ঋণের আলাদা রিকভারি ক্যাম্প করুন।\n"
+            f"- **{scope_title}**-এর গড় **OTR Curr {otr_curr:.2f}%** (ঘাটতি **{otr_gap:.2f} pp**); সাপ্তাহিক কিস্তি ফলোআপ ও প্রাক-রিমাইন্ডার বাড়ান।\n"
+            f"- গড় **PAR Curr {par_curr:.2f}%** ও **Total Due Current {due_curr:,.2f}** কমাতে মেয়াদোত্তীর্ণ ঋণের আলাদা রিকভারি ক্যাম্প করুন।\n"
             f"- সঞ্চয় প্রবৃদ্ধি (**{sav_curr - sav_prev:+,.2f}**) ধরে রেখে ঋণস্থিতি বৃদ্ধির সাথে সামঞ্জস্য রাখুন।"
         )
+
+# -----------------------------
+# 5. Export
+# -----------------------------
+out_buf = io.BytesIO()
+with pd.ExcelWriter(out_buf, engine="openpyxl") as writer:
+    summary_comp.to_excel(writer, sheet_name="Summary_Comparison", index=False)
+    df_view[cols_show].to_excel(writer, sheet_name="Staff_Comparison", index=False)
+
+st.download_button(
+    label="📥 তুলনামূলক রিপোর্ট (Excel) ডাউনলোড করুন",
+    data=out_buf.getvalue(),
+    file_name="sdi_mom_comparison.xlsx",
+    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+)

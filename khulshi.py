@@ -27,7 +27,7 @@ uploaded_files = st.file_uploader(
     type=["pdf", "xlsx", "xls", "csv", "tsv"],
     accept_multiple_files=True,
 )
-st.write("Uploaded count:", len(uploaded_files) if uploaded_files else 0))
+st.write("Uploaded count:", len(uploaded_files) if uploaded_files else 0)
 st.title("📊 SDI শাখা ও স্টাফভিত্তিক পূর্ববর্তী বনাম বর্তমান মাস তুলনা")
 
 

@@ -297,4 +297,7 @@ st.markdown("### ২. Field Officer Name অনুযায়ী বিস্�
 cols_show = [
     "Branch", "FO_Code", "Field Officer Name",
     "Member_Prev", "Member_Curr", "Member_Diff",
-    "Savings_Prev", "Savings_
+    "Savings_Prev", "Savings_Curr", "Savings_Diff", "Savings_Growth_%",
+    "Loan_Prev", "Loan_Curr", "Loan_Diff",
+    "Total_Due_Curr", "OTR_Curr", "PAR_Curr", "OTR_Gap_pp", "Action_Plan",
+]

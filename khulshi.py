@@ -33,9 +33,23 @@ def make_empty_df(rows: int = 3) -> pd.DataFrame:
     for _ in range(rows):
         row = {"FO_Code": "", "FO_Name": ""}
         for col in NUMERIC_COLS:
-            row[col] = np.nan
+            row[col] = 0.00
         data.append(row)
-    return pd.DataFrame(data, columns=REQUIRED_COLS)
+    df = pd.DataFrame(data, columns=REQUIRED_COLS)
+    return enforce_dtypes(df)
+
+
+def enforce_dtypes(df: pd.DataFrame) -> pd.DataFrame:
+    d = df.copy()
+    for col in REQUIRED_COLS:
+        if col not in d.columns:
+            d[col] = "" if col in ("FO_Code", "FO_Name") else 0.00
+    d = d[REQUIRED_COLS].reset_index(drop=True)
+    d["FO_Code"] = d["FO_Code"].fillna("").astype(str)
+    d["FO_Name"] = d["FO_Name"].fillna("").astype(str)
+    for col in NUMERIC_COLS:
+        d[col] = pd.to_numeric(d[col], errors="coerce").fillna(0.00).round(2).astype("float64")
+    return d
 
 
 def clean_num(val) -> float:
@@ -87,7 +101,11 @@ def parse_html_xls(raw: bytes) -> tuple[pd.DataFrame, dict]:
     full_text = re.sub(r"\s+", " ", " ".join(doc.xpath("//text()"))).strip()
 
     meta = {"format": "HTML-XLS", "branch": None, "reporting_date": None, "print_date": None}
-    m_br = re.search(r"Branch Name\s*&\s*Code\s*:?\s*(.+?)(?=\s+Branch Address|\s+Reporting Date|$)", full_text, re.I)
+    m_br = re.search(
+        r"Branch Name\s*&\s*Code\s*:?\s*(.+?)(?=\s+Branch Address|\s+Reporting Date|$)",
+        full_text,
+        re.I,
+    )
     if m_br:
         meta["branch"] = m_br.group(1).strip()
     m_rep = re.search(r"Reporting Date\s*:?\s*([0-9\-]+\s+To\s+[0-9\-]+)", full_text, re.I)
@@ -148,7 +166,11 @@ def extract_positional_from_raw_sheet(raw_df: pd.DataFrame) -> pd.DataFrame:
 def parse_uploaded_file(uploaded_file) -> tuple[pd.DataFrame, dict]:
     name = uploaded_file.name.lower()
     raw = uploaded_file.getvalue()
-    meta = {"file_name": uploaded_file.name, "size_kb": round(len(raw) / 1024, 2), "format": name.split(".")[-1].upper()}
+    meta = {
+        "file_name": uploaded_file.name,
+        "size_kb": round(len(raw) / 1024, 2),
+        "format": name.split(".")[-1].upper(),
+    }
 
     if name.endswith((".html", ".htm")) or (name.endswith(".xls") and is_html_content(raw)):
         df, h_meta = parse_html_xls(raw)
@@ -210,24 +232,8 @@ def parse_uploaded_file(uploaded_file) -> tuple[pd.DataFrame, dict]:
     raise ValueError("অসমর্থিত ফাইল ফরম্যাট।")
 
 
-def sanitize_df(df: pd.DataFrame, preserve_nan: bool = False) -> pd.DataFrame:
-    if df is None or df.empty:
-        return make_empty_df(3)
-    d = df.copy()
-    for col in REQUIRED_COLS:
-        if col not in d.columns:
-            d[col] = "" if col in ("FO_Code", "FO_Name") else np.nan
-    d = d[REQUIRED_COLS].copy()
-    d["FO_Code"] = d["FO_Code"].fillna("").astype(str)
-    d["FO_Name"] = d["FO_Name"].fillna("").astype(str)
-    for col in NUMERIC_COLS:
-        s = pd.to_numeric(d[col], errors="coerce")
-        d[col] = s if preserve_nan else s.fillna(0.00).round(2)
-    return d.reset_index(drop=True)
-
-
 def compute_comparison(df: pd.DataFrame) -> pd.DataFrame:
-    d = sanitize_df(df, preserve_nan=False)
+    d = enforce_dtypes(df)
     for metric in ["Member", "Borrower", "Savings", "Loan", "Due"]:
         prev = d[f"{metric}_Prev"]
         curr = d[f"{metric}_Curr"]
@@ -364,7 +370,7 @@ if uploaded is not None:
     if file_id != st.session_state.last_uploaded_id or reload_clicked:
         try:
             parsed_df, meta = parse_uploaded_file(uploaded)
-            clean_parsed = sanitize_df(parsed_df, preserve_nan=False)
+            clean_parsed = enforce_dtypes(parsed_df)
             if meta.get("branch"):
                 st.session_state.active_branch = meta["branch"]
             st.session_state.editor_df = clean_parsed
@@ -400,8 +406,8 @@ if st.session_state.upload_meta:
     mc1.metric("ফাইল", m.get("file_name", "-"))
     mc2.metric("ফরম্যাট / সাইজ", f"{m.get('format', '-')} ({m.get('size_kb', 0):.2f} KB)")
     mc3.metric("রিপোর্টিং সময়", m.get("reporting_date") or "-")
-    mc4.metric("মোট FO সারি", f"{m.get('rows', 0):.2f}")
-    st.dataframe(st.session_state.editor_df.head(5), use_container_width=True)
+    mc4.metric("মোট FO সারি", f"{m.get('rows', 0)}")
+    st.dataframe(st.session_state.editor_df.head(5), use_container_width=True, hide_index=True)
 
 # --- Manual Editable Grid ---
 h_col1, h_col2 = st.columns([3, 1])
@@ -414,20 +420,26 @@ with h_col2:
         st.rerun()
 
 column_config = {
-    "FO_Code": st.column_config.TextColumn("FO Code"),
-    "FO_Name": st.column_config.TextColumn("Staff / FO Name"),
+    "FO_Code": st.column_config.TextColumn("FO Code", disabled=False),
+    "FO_Name": st.column_config.TextColumn("Staff / FO Name", disabled=False),
 }
 for col in NUMERIC_COLS:
-    column_config[col] = st.column_config.NumberColumn(col, step=0.01, format="%.2f")
+    column_config[col] = st.column_config.NumberColumn(col, step=0.01, format="%.2f", disabled=False)
+
+editor_key = f"editor_{st.session_state.editor_ver}"
 
 edited_df = st.data_editor(
     st.session_state.editor_df,
     num_rows="dynamic",
     use_container_width=True,
+    hide_index=True,
     column_config=column_config,
-    key=f"editor_{st.session_state.editor_ver}",
+    key=editor_key,
 )
-st.session_state.editor_df = edited_df
+
+# শুধু প্রকৃত পরিবর্তন হলেই session_state আপডেট করুন (টাইপিং রিভার্ট এড়াতে)
+if not edited_df.equals(st.session_state.editor_df):
+    st.session_state.editor_df = enforce_dtypes(edited_df)
 
 # --- Comparison & KPIs ---
 comp = compute_comparison(st.session_state.editor_df)
@@ -460,13 +472,13 @@ styled = (
     .map(color_pos_good, subset=["Member_Diff", "Borrower_Diff", "Savings_Diff", "Loan_Diff", "OTR_Diff"])
     .map(color_neg_good, subset=["PAR_Diff"])
 )
-st.dataframe(styled, use_container_width=True)
+st.dataframe(styled, use_container_width=True, hide_index=True)
 
 st.subheader("৩. বকেয়ার পূর্বের ও বর্তমানের পার্থক্য ও অর্জনের হার")
 due_cols = ["FO_Code", "FO_Name", "Due_Prev", "Due_Curr", "Due_Diff", "Due_Ach_%"]
 due_fmt = {c: "{:.2f}" for c in due_cols if c not in ("FO_Code", "FO_Name")}
 due_styled = comp[due_cols].style.format(due_fmt).map(color_neg_good, subset=["Due_Diff"])
-st.dataframe(due_styled, use_container_width=True)
+st.dataframe(due_styled, use_container_width=True, hide_index=True)
 
 st.subheader("৪. ML স্যুট (IsolationForest + LOF + KMeans + Ridge)")
 ml_df = run_ml_suite(comp)
@@ -480,6 +492,7 @@ st.dataframe(
         "Projected_Next_OTR": "{:.2f}",
     }),
     use_container_width=True,
+    hide_index=True,
 )
 
 st.subheader("৫. ভবিষ্যৎ করণীয় (LLM / AI পরামর্শ)")

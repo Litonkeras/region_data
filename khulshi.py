@@ -597,23 +597,39 @@ def build_summary_from_comp(summary_comp: pd.DataFrame, scope_title: str) -> str
     return "\n".join(lines)
 
 
-def build_manual_summary_df(existing_branches=None, existing_staff=None, existing_periods=None) -> tuple[pd.DataFrame, str]:
+def _sync_uploaded_meta(df_all: pd.DataFrame):
+    cache = st.session_state.setdefault(
+        "uploaded_meta_cache",
+        {"branches": [], "staff": [], "periods": []},
+    )
+    branches = sorted({str(x).strip() for x in df_all["Branch"].dropna().unique() if str(x).strip() and str(x).strip() != "Unknown"})
+    staff = sorted({
+        str(x).strip()
+        for x in df_all["Field Officer Name"].dropna().unique()
+        if str(x).strip() and str(x).strip() != "Unknown"
+    })
+    periods = sorted({str(x).strip() for x in df_all["Period"].dropna().unique() if str(x).strip()}) if "Period" in df_all.columns else []
+
+    cache["branches"] = sorted(set(cache["branches"]) | set(branches))
+    cache["staff"] = sorted(set(cache["staff"]) | set(staff))
+    cache["periods"] = sorted(set(cache["periods"]) | set(periods))
+
+
+def build_manual_summary_df() -> tuple[pd.DataFrame, str]:
     st.markdown("### ✍️ ম্যানুয়াল তথ্য টাইপ করুন (Prev বনাম Curr)")
 
-    existing_branches = sorted({b for b in (existing_branches or []) if b and b != "Unknown"})
-    existing_staff = sorted({s for s in (existing_staff or []) if s and s != "Unknown"})
-    existing_periods = sorted({p for p in (existing_periods or []) if p})
+    cache = st.session_state.get("uploaded_meta_cache", {"branches": [], "staff": [], "periods": []})
+    branch_presets = ["— আপলোড থেকে নির্বাচন করুন —"] + list(cache.get("branches", []))
+    staff_presets = ["— আপলোড থেকে নির্বাচন করুন —"] + list(cache.get("staff", []))
+    period_presets = ["— আপলোড থেকে নির্বাচন করুন —"] + list(cache.get("periods", []))
 
-    branch_presets = ["Khulshi"] + [b for b in existing_branches if b != "Khulshi"]
-    staff_presets = ["Md Monirul islam"] + [s for s in existing_staff if s != "Md Monirul islam"]
-    period_presets = ["Prev vs Curr", "FY 2026-27"] + [
-        p for p in existing_periods if p not in {"Prev vs Curr", "FY 2026-27"}
-    ]
+    if not cache.get("branches") and not cache.get("staff") and not cache.get("periods"):
+        st.caption("টিপস: আগে **ফাইল আপলোড** মোডে ফাইল দিলে এখানকার প্রিসেটে আপলোড করা ফাইলের শাখা, স্টাফ ও পিরিয়ড চলে আসবে।")
 
     st.session_state.setdefault("manual_meta_ver", 0)
-    st.session_state.setdefault("manual_branch_val", "Khulshi")
-    st.session_state.setdefault("manual_staff_val", "Md Monirul islam")
-    st.session_state.setdefault("manual_period_val", "Prev vs Curr")
+    st.session_state.setdefault("manual_branch_val", "")
+    st.session_state.setdefault("manual_staff_val", "")
+    st.session_state.setdefault("manual_period_val", "")
 
     p1, p2, p3, p4 = st.columns([1.2, 1.2, 1.2, 0.8])
     picked_branch = p1.selectbox("শাখা প্রিসেট", branch_presets, key="preset_branch_sel")
@@ -621,9 +637,12 @@ def build_manual_summary_df(existing_branches=None, existing_staff=None, existin
     picked_period = p3.selectbox("পিরিয়ড প্রিসেট", period_presets, key="preset_period_sel")
 
     if p4.button("প্রিসেট বসাও", key="apply_manual_presets"):
-        st.session_state["manual_branch_val"] = picked_branch
-        st.session_state["manual_staff_val"] = picked_staff
-        st.session_state["manual_period_val"] = picked_period
+        if picked_branch != "— আপলোড থেকে নির্বাচন করুন —":
+            st.session_state["manual_branch_val"] = picked_branch
+        if picked_staff != "— আপলোড থেকে নির্বাচন করুন —":
+            st.session_state["manual_staff_val"] = picked_staff
+        if picked_period != "— আপলোড থেকে নির্বাচন করুন —":
+            st.session_state["manual_period_val"] = picked_period
         st.session_state["manual_meta_ver"] += 1
         st.rerun()
 
@@ -632,16 +651,19 @@ def build_manual_summary_df(existing_branches=None, existing_staff=None, existin
     manual_branch = m1.text_input(
         "শাখার নাম (Branch)",
         value=st.session_state["manual_branch_val"],
+        placeholder="শাখার নাম লিখুন",
         key=f"manual_branch_input_{ver}",
     )
     manual_staff = m2.text_input(
         "Field Officer Name",
         value=st.session_state["manual_staff_val"],
+        placeholder="Field Officer Name লিখুন",
         key=f"manual_staff_input_{ver}",
     )
     manual_period = m3.text_input(
         "পিরিয়ড / মাস",
         value=st.session_state["manual_period_val"],
+        placeholder="যেমন: Dec 2026 vs Nov 2026",
         key=f"manual_period_input_{ver}",
     )
 
@@ -649,9 +671,9 @@ def build_manual_summary_df(existing_branches=None, existing_staff=None, existin
     st.session_state["manual_staff_val"] = manual_staff
     st.session_state["manual_period_val"] = manual_period
 
-    clean_branch = (manual_branch or "Unknown").strip()
-    clean_staff = (manual_staff or "Unknown").strip()
-    clean_period = (manual_period or "Prev vs Curr").strip()
+    clean_branch = (manual_branch or "Unspecified Branch").strip()
+    clean_staff = (manual_staff or "Unspecified Staff").strip()
+    clean_period = (manual_period or "Unspecified Period").strip()
 
     h1, h2, h3 = st.columns([2.2, 1.5, 1.5])
     h1.markdown("**Metric**")
@@ -755,6 +777,8 @@ else:
         st.stop()
 
     df_all = enrich_metrics(pd.concat(frames, ignore_index=True))
+    _sync_uploaded_meta(df_all)
+
     branches = sorted(df_all["Branch"].dropna().unique().tolist())
     periods = sorted(df_all["Period"].dropna().unique().tolist()) if "Period" in df_all.columns else []
 

@@ -35,11 +35,12 @@ def make_empty_df(rows: int = 3) -> pd.DataFrame:
         for col in NUMERIC_COLS:
             row[col] = 0.00
         data.append(row)
-    df = pd.DataFrame(data, columns=REQUIRED_COLS)
-    return enforce_dtypes(df)
+    return enforce_dtypes(pd.DataFrame(data, columns=REQUIRED_COLS))
 
 
 def enforce_dtypes(df: pd.DataFrame) -> pd.DataFrame:
+    if df is None or df.empty:
+        return make_empty_df(3)
     d = df.copy()
     for col in REQUIRED_COLS:
         if col not in d.columns:
@@ -232,6 +233,45 @@ def parse_uploaded_file(uploaded_file) -> tuple[pd.DataFrame, dict]:
     raise ValueError("অসমর্থিত ফাইল ফরম্যাট।")
 
 
+def apply_editor_delta(base_df: pd.DataFrame, editor_state: dict | None) -> pd.DataFrame:
+    """st.session_state[editor_key]-এর edited/added/deleted rows প্রয়োগ করে কার্যকর DataFrame বানায়।"""
+    d = enforce_dtypes(base_df)
+    if not isinstance(editor_state, dict):
+        return d
+
+    edited_rows = editor_state.get("edited_rows") or {}
+    for row_idx, changes in edited_rows.items():
+        idx = int(row_idx)
+        if idx in d.index and isinstance(changes, dict):
+            for col, val in changes.items():
+                if col in NUMERIC_COLS:
+                    d.loc[idx, col] = clean_num(val)
+                elif col in REQUIRED_COLS:
+                    d.loc[idx, col] = "" if val is None else str(val)
+
+    added_rows = editor_state.get("added_rows") or []
+    if added_rows:
+        new_recs = []
+        for row in added_rows:
+            rec = {c: ("" if c in ("FO_Code", "FO_Name") else 0.00) for c in REQUIRED_COLS}
+            if isinstance(row, dict):
+                for col, val in row.items():
+                    if col in NUMERIC_COLS:
+                        rec[col] = clean_num(val)
+                    elif col in REQUIRED_COLS:
+                        rec[col] = "" if val is None else str(val)
+            new_recs.append(rec)
+        d = pd.concat([d, pd.DataFrame(new_recs, columns=REQUIRED_COLS)], ignore_index=True)
+
+    deleted_rows = editor_state.get("deleted_rows") or []
+    if deleted_rows:
+        drop_idx = [int(i) for i in deleted_rows if int(i) in d.index]
+        if drop_idx:
+            d = d.drop(index=drop_idx).reset_index(drop=True)
+
+    return enforce_dtypes(d)
+
+
 def compute_comparison(df: pd.DataFrame) -> pd.DataFrame:
     d = enforce_dtypes(df)
     for metric in ["Member", "Borrower", "Savings", "Loan", "Due"]:
@@ -346,8 +386,8 @@ def color_neg_good(val):
 # --- Session State Init ---
 if "active_branch" not in st.session_state:
     st.session_state.active_branch = DEFAULT_BRANCH
-if "editor_df" not in st.session_state:
-    st.session_state.editor_df = make_empty_df(3)
+if "base_df" not in st.session_state:
+    st.session_state.base_df = make_empty_df(3)
 if "editor_ver" not in st.session_state:
     st.session_state.editor_ver = 0
 if "last_uploaded_id" not in st.session_state:
@@ -373,7 +413,7 @@ if uploaded is not None:
             clean_parsed = enforce_dtypes(parsed_df)
             if meta.get("branch"):
                 st.session_state.active_branch = meta["branch"]
-            st.session_state.editor_df = clean_parsed
+            st.session_state.base_df = clean_parsed
             st.session_state.editor_ver += 1
             meta["rows"] = len(clean_parsed)
             st.session_state.upload_meta = meta
@@ -388,7 +428,7 @@ else:
         st.session_state.upload_meta = None
         st.session_state.upload_status = None
         st.session_state.active_branch = DEFAULT_BRANCH
-        st.session_state.editor_df = make_empty_df(3)
+        st.session_state.base_df = make_empty_df(3)
         st.session_state.editor_ver += 1
         st.rerun()
 
@@ -397,6 +437,7 @@ if st.session_state.upload_status:
     (st.success if kind == "success" else st.error)(msg)
 
 active_branch = st.session_state.active_branch
+editor_key = f"editor_{st.session_state.editor_ver}"
 
 # --- Initial File Info ---
 if st.session_state.upload_meta:
@@ -407,15 +448,17 @@ if st.session_state.upload_meta:
     mc2.metric("ফরম্যাট / সাইজ", f"{m.get('format', '-')} ({m.get('size_kb', 0):.2f} KB)")
     mc3.metric("রিপোর্টিং সময়", m.get("reporting_date") or "-")
     mc4.metric("মোট FO সারি", f"{m.get('rows', 0)}")
-    st.dataframe(st.session_state.editor_df.head(5), use_container_width=True, hide_index=True)
+    st.dataframe(st.session_state.base_df.head(5), use_container_width=True, hide_index=True)
 
 # --- Manual Editable Grid ---
-h_col1, h_col2 = st.columns([3, 1])
+h_col1, h_col2, h_col3 = st.columns([3, 1, 1])
 with h_col1:
     st.subheader(f"১. ম্যানুয়াল এডিটযোগ্য ডেটা — {active_branch}")
 with h_col2:
+    save_clicked = st.button("পরিবর্তন সেভ করুন")
+with h_col3:
     if st.button("সব সেল ফাঁকা করুন"):
-        st.session_state.editor_df = make_empty_df(3)
+        st.session_state.base_df = make_empty_df(3)
         st.session_state.editor_ver += 1
         st.rerun()
 
@@ -426,23 +469,25 @@ column_config = {
 for col in NUMERIC_COLS:
     column_config[col] = st.column_config.NumberColumn(col, step=0.01, format="%.2f", disabled=False)
 
-editor_key = f"editor_{st.session_state.editor_ver}"
-
-edited_df = st.data_editor(
-    st.session_state.editor_df,
+st.data_editor(
+    st.session_state.base_df,
     num_rows="dynamic",
     use_container_width=True,
-    hide_index=True,
     column_config=column_config,
     key=editor_key,
 )
 
-# শুধু প্রকৃত পরিবর্তন হলেই session_state আপডেট করুন (টাইপিং রিভার্ট এড়াতে)
-if not edited_df.equals(st.session_state.editor_df):
-    st.session_state.editor_df = enforce_dtypes(edited_df)
+# ডেল্টা থেকে তৎক্ষণাৎ কার্যকর DataFrame তৈরি (টাইপ করা সংখ্যা সাথে সাথে ড্যাশবোর্ডে দেখাবে)
+working_df = apply_editor_delta(st.session_state.base_df, st.session_state.get(editor_key))
+
+if save_clicked:
+    st.session_state.base_df = working_df.copy()
+    st.session_state.editor_ver += 1
+    st.success("ম্যানুয়াল পরিবর্তন সেভ হয়েছে।")
+    st.rerun()
 
 # --- Comparison & KPIs ---
-comp = compute_comparison(st.session_state.editor_df)
+comp = compute_comparison(working_df)
 
 c1, c2, c3, c4 = st.columns(4)
 for col_ui, metric, label in [

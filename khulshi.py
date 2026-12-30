@@ -1,6 +1,7 @@
 import io
 import os
 import re
+import zipfile
 from html.parser import HTMLParser
 import numpy as np
 import pandas as pd
@@ -278,13 +279,24 @@ def _extract_branch_from_header(header_info: str, fallback: str) -> str:
 # ---------------------------------------------------------------------------
 # Universal Tabular / XLS / HTML / PDF Readers
 # ---------------------------------------------------------------------------
+def _is_xlsx_zip(file_bytes: bytes) -> bool:
+    if not file_bytes.startswith(b"PK"):
+        return False
+    try:
+        with zipfile.ZipFile(io.BytesIO(file_bytes)) as zf:
+            names = set(zf.namelist())
+            return "xl/workbook.xml" in names or any(n.startswith("xl/") for n in names)
+    except Exception:
+        return False
+
+
 def _read_any_tabular_sheets(file_bytes: bytes, file_name: str) -> tuple[list[tuple[str, pd.DataFrame]], list[str]]:
     name_lower = file_name.lower()
     base_name = file_name.rsplit(".", 1)[0]
     sheets: list[tuple[str, pd.DataFrame]] = []
     notes: list[str] = []
 
-    if file_bytes.startswith(b"PK"):
+    if _is_xlsx_zip(file_bytes):
         try:
             xl = pd.ExcelFile(io.BytesIO(file_bytes), engine="openpyxl")
             for sh in xl.sheet_names:
@@ -458,10 +470,47 @@ def _extract_flat_from_sheet(raw_df: pd.DataFrame, branch_label: str) -> pd.Data
     return out[out[num_cols].notna().any(axis=1)].copy()
 
 
+def _fallback_numeric_rows(raw_df: pd.DataFrame, branch_label: str) -> pd.DataFrame:
+    if raw_df is None or raw_df.empty:
+        return pd.DataFrame()
+    rows = []
+    for idx, row in raw_df.iterrows():
+        vals = [
+            str(x).strip()
+            for x in row.tolist()
+            if not _is_missing_scalar(x) and pd.notna(x) and str(x).strip()
+        ]
+        if len(vals) < 2:
+            continue
+        valid_nums = [n for n in (to_num(x) for x in vals) if pd.notna(n)]
+        if len(valid_nums) < 2:
+            continue
+        label = vals[0] if re.search(r"[A-Za-z\u0980-\u09FF]", vals[0]) else f"Row_{idx + 1}"
+        rows.append({
+            "Branch": str(branch_label),
+            "Period": "Mobile/Fallback",
+            "Field Officer Name": label,
+            "Member_Prev": valid_nums[0],
+            "Member_Curr": valid_nums[1],
+            "Savings_Prev": valid_nums[2] if len(valid_nums) > 2 else np.nan,
+            "Savings_Curr": valid_nums[3] if len(valid_nums) > 3 else np.nan,
+            "Loan_Prev": valid_nums[4] if len(valid_nums) > 4 else np.nan,
+            "Loan_Curr": valid_nums[5] if len(valid_nums) > 5 else np.nan,
+            "Due_Prev_Total": np.nan,
+            "Total_Due_Curr": valid_nums[-3] if len(valid_nums) >= 3 else np.nan,
+            "OTR_Curr": valid_nums[-2] if len(valid_nums) >= 2 else np.nan,
+            "PAR_Curr": valid_nums[-1] if len(valid_nums) >= 1 else np.nan,
+        })
+    return pd.DataFrame(rows)
+
+
 @st.cache_data(show_spinner=False)
 def parse_sdi_pdf_cached(file_bytes: bytes, file_name: str) -> tuple[pd.DataFrame, str]:
     with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
         text = "\n".join(p.extract_text() or "" for p in pdf.pages)
+    if not text.strip():
+        return pd.DataFrame(), "PDF-এ কোনো টেক্সট পাওয়া যায়নি (সম্ভবত স্ক্যান/ইমেজ PDF)।"
+
     m_branch = re.search(r"Branch Name & Code\s*:\s*(.+)", text)
     branch_name = m_branch.group(1).strip() if m_branch else file_name.rsplit(".", 1)[0]
     m_period = re.search(r"(\d{2}-\d{2}-\d{4}\s*(?:To|Το|to)\s*\d{2}-\d{2}-\d{4})", text)
@@ -481,8 +530,7 @@ def parse_sdi_pdf_cached(file_bytes: bytes, file_name: str) -> tuple[pd.DataFram
         clean_name = re.sub(r"\s+", " ", name).strip(" -|")
         if not clean_name or re.fullmatch(r"[\d\W]+", clean_name):
             continue
-        nums = [to_num(x) for x in re.findall(r"-?\d[\d,]*\.\d{2}|-?\d+", rest)]
-        nums = [x for x in nums if not np.isnan(x)]
+        nums = [n for n in (to_num(x) for x in re.findall(r"-?\d[\d,]*\.\d{2}|-?\d+", rest)) if not np.isnan(n)]
         total_due_curr, otr, par = extract_due_otr_par_smart(ln, nums)
         fo_rows.append({
             "Branch": str(branch_name),
@@ -506,7 +554,8 @@ def parse_sdi_pdf_cached(file_bytes: bytes, file_name: str) -> tuple[pd.DataFram
 def parse_tabular_cached(file_bytes: bytes, file_name: str) -> tuple[pd.DataFrame, str]:
     sheets, notes = _read_any_tabular_sheets(file_bytes, file_name)
     if not sheets:
-        return pd.DataFrame(), "Sheet/Table read failed\n" + "\n".join(notes)
+        diag = f"bytes={len(file_bytes)}, head={file_bytes[:24]!r}"
+        return pd.DataFrame(), "Sheet/Table read failed\n" + "\n".join(notes + [diag])
     preview_lines = [f"Sheets: {[s[0] for s in sheets]}", sheets[0][1].head(5).to_string()]
     collected = []
     for label, raw_df in sheets:
@@ -520,8 +569,36 @@ def parse_tabular_cached(file_bytes: bytes, file_name: str) -> tuple[pd.DataFram
         if not flat.empty:
             collected.append(flat)
     if not collected:
+        for label, raw_df in sheets:
+            fb = _fallback_numeric_rows(raw_df, label)
+            if not fb.empty:
+                collected.append(fb)
+    if not collected:
         return pd.DataFrame(), "\n".join(preview_lines)
     return pd.concat(collected, ignore_index=True), "\n".join(preview_lines)
+
+
+def _extract_uploaded_frames(file_bytes: bytes, file_name: str) -> list[tuple[pd.DataFrame, str]]:
+    if file_name.lower().endswith(".zip") and zipfile.is_zipfile(io.BytesIO(file_bytes)):
+        out = []
+        with zipfile.ZipFile(io.BytesIO(file_bytes)) as zf:
+            for member in zf.namelist():
+                if member.endswith("/"):
+                    continue
+                m_bytes = zf.read(member)
+                if member.lower().endswith(".pdf"):
+                    df_fo, prev = parse_sdi_pdf_cached(m_bytes, member)
+                else:
+                    df_fo, prev = parse_tabular_cached(m_bytes, member)
+                out.append((df_fo, f"{file_name} -> {member}: {prev}"))
+        return out
+
+    if file_bytes.startswith(b"%PDF-") or file_name.lower().endswith(".pdf"):
+        df_fo, prev = parse_sdi_pdf_cached(file_bytes, file_name)
+        return [(df_fo, prev)]
+
+    df_fo, prev = parse_tabular_cached(file_bytes, file_name)
+    return [(df_fo, prev)]
 
 
 # ---------------------------------------------------------------------------
@@ -745,8 +822,8 @@ if input_mode == "ম্যানুয়াল টাইপ (Manual Entry)":
     summary_comp, scope_title = build_manual_summary_df()
 else:
     uploaded_files = st.file_uploader(
-        "এক বা একাধিক PDF / Excel / CSV ফাইল আপলোড করুন",
-        type=["pdf", "xlsx", "xls", "csv", "tsv"],
+        "এক বা একাধিক PDF / Excel / CSV / HTML / ZIP ফাইল আপলোড করুন",
+        type=None,
         accept_multiple_files=True,
         key="mobile_safe_uploader",
     )
@@ -759,13 +836,13 @@ else:
     for f in uploaded_files:
         try:
             raw = f.getvalue()
-            if f.name.lower().endswith(".pdf"):
-                df_fo, prev = parse_sdi_pdf_cached(raw, f.name)
-            else:
-                df_fo, prev = parse_tabular_cached(raw, f.name)
-            previews[f.name] = prev
-            if df_fo is not None and not df_fo.empty:
-                frames.append(df_fo)
+            extracted = _extract_uploaded_frames(raw, f.name)
+            prev_chunks = []
+            for df_fo, prev in extracted:
+                prev_chunks.append(prev)
+                if df_fo is not None and not df_fo.empty:
+                    frames.append(df_fo)
+            previews[f.name] = "\n---\n".join(prev_chunks)
         except Exception as exc:
             st.warning(f"`{f.name}` প্রসেস করতে সমস্যা হয়েছে: {exc}")
 

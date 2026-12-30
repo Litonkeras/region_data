@@ -21,13 +21,11 @@ try:
 except Exception:
     HAS_GENAI = False
 
-st.set_page_config(page_title="SDI Dashboard", layout="wide")
-uploaded_files = st.file_uploader(
-    "ফাইল আপলোড করুন",
-    type=["pdf", "xlsx", "xls", "csv", "tsv"],
-    accept_multiple_files=True,
+st.set_page_config(
+    page_title="SDI Multi-Branch & Staff MoM Dashboard",
+    layout="wide",
+    initial_sidebar_state="expanded",
 )
-st.write("Uploaded count:", len(uploaded_files) if uploaded_files else 0)
 st.title("📊 SDI শাখা ও স্টাফভিত্তিক পূর্ববর্তী বনাম বর্তমান মাস তুলনা")
 
 
@@ -95,8 +93,10 @@ def parse_sdi_pdf(file_bytes: bytes, file_name: str) -> tuple[dict, pd.DataFrame
     )
 
     for ln in lines:
-        if ln.lower().startswith(("total", "changes", "sl. no", "periodical")):
+        low = ln.lower()
+        if low.startswith(("total", "changes", "sl. no", "periodical", "branch name")):
             continue
+
         m = fo_pattern.match(ln)
         if m:
             code, name, mem_curr, mem_prev, rest = m.groups()
@@ -105,7 +105,7 @@ def parse_sdi_pdf(file_bytes: bytes, file_name: str) -> tuple[dict, pd.DataFrame
                 continue
 
             total_due_curr, otr, par, _ = split_due_otr_par_from_line(ln)
-            nums = [to_num(x) for x in re.findall(r"\d[\d,]*\.\d{2}|\d+", rest)]
+            nums = [to_num(x) for x in re.findall(r"-?\d[\d,]*\.\d{2}|-?\d+", rest)]
             nums = [x for x in nums if not np.isnan(x)]
 
             if np.isnan(otr) and len(nums) >= 2:
@@ -114,7 +114,7 @@ def parse_sdi_pdf(file_bytes: bytes, file_name: str) -> tuple[dict, pd.DataFrame
                 par = nums[-1]
             if np.isnan(total_due_curr) and len(nums) >= 3:
                 candidate_due = nums[-3]
-                if candidate_due < 100_000_000:
+                if abs(candidate_due) < 100_000_000:
                     total_due_curr = candidate_due
 
             fo_rows.append({
@@ -133,9 +133,34 @@ def parse_sdi_pdf(file_bytes: bytes, file_name: str) -> tuple[dict, pd.DataFrame
                 "OTR_Curr": otr,
                 "PAR_Curr": par,
             })
+        else:
+            # Fallback for PDF lines where member counts or spacing vary
+            m_fb = re.match(r"^(?:\d+\s+)?(\d{3,6})\s+([A-Za-z][A-Za-z\s.\-']+?)\s+(-?\d[\d,\.\s-]*)$", ln)
+            if m_fb:
+                code, name, rest = m_fb.groups()
+                nums = [to_num(x) for x in re.findall(r"-?\d[\d,]*\.\d{2}|-?\d+", rest)]
+                nums = [x for x in nums if not np.isnan(x)]
+                if len(nums) >= 4:
+                    total_due_curr, otr, par, _ = split_due_otr_par_from_line(ln)
+                    fo_rows.append({
+                        "Branch": branch_name,
+                        "Period": period,
+                        "FO_Code": code,
+                        "Field Officer Name": name.strip(),
+                        "Staff_Label": f"{code} - {name.strip()}",
+                        "Member_Prev": nums[0],
+                        "Member_Curr": nums[1],
+                        "Savings_Prev": nums[2] if len(nums) > 2 else np.nan,
+                        "Savings_Curr": nums[3] if len(nums) > 3 else np.nan,
+                        "Loan_Prev": nums[4] if len(nums) > 4 else np.nan,
+                        "Loan_Curr": nums[5] if len(nums) > 5 else np.nan,
+                        "Total_Due_Curr": total_due_curr if not np.isnan(total_due_curr) else (nums[-3] if len(nums) >= 3 else np.nan),
+                        "OTR_Curr": otr if not np.isnan(otr) else (nums[-2] if len(nums) >= 2 else np.nan),
+                        "PAR_Curr": par if not np.isnan(par) else nums[-1],
+                    })
 
     df_fo = pd.DataFrame(fo_rows)
-    return {"Branch": branch_name, "Period": period}, df_fo
+    return {"Branch": branch_name, "Period": period, "raw_text": text}, df_fo
 
 
 def read_tabular_dataframe(file_bytes: bytes, file_name: str) -> pd.DataFrame:
@@ -186,7 +211,7 @@ def read_tabular_dataframe(file_bytes: bytes, file_name: str) -> pd.DataFrame:
         st.code(file_bytes[:300].decode("latin1", errors="replace"))
 
     st.error(
-        f"`{file_name}` ফাইলটির ফরম্যাট শনাক্ত করা যায়নি (সম্ভবত পাসওয়ার্ড-লকড, ক্ষতিগ্রস্ত বা কাস্টম এক্সপোর্ট)। "
+        f"`{file_name}` ফাইলটির ফরম্যাট শনাক্ত করা যায়নি। "
         "Excel/Calc-এ খুলে `.xlsx` বা `.csv` হিসেবে সেভ করে আবার আপলোড করুন।"
     )
     return pd.DataFrame()
@@ -286,42 +311,76 @@ def build_rule_based_summary(
     par_curr = df_view["PAR_Curr"].mean()
     otr_gap = 100.0 - otr_curr if pd.notna(otr_curr) else 0.0
 
-    # 1. Specific Staff selected
     if selected_staff_name != "সব স্টাফ (All Staff)":
         row = df_view.iloc[0]
         code_txt = f" ({row['FO_Code']})" if str(row.get("FO_Code", "")).strip() else ""
         staff_title = f"**{selected_staff_name}{code_txt}**"
         lines = [
             f"#### কর্মীভিত্তিক পরামর্শ — {staff_title} (শাখা: **{row['Branch']}**)",
-            f"- **বর্তমান চিত্র:** OTR **{otr_curr:.2f}%** (লক্ষ্য ১০০% থেকে ঘাটতি **{otr_gap:.2f} pp**), PAR **{par_curr:.2f}%**, Total Due Current **{due_curr:,.2f}**।",
+            f"- **বর্তমান চিত্র:** OTR **{otr_curr:.2f}%** (ঘাটতি **{otr_gap:.2f} pp**), PAR **{par_curr:.2f}%**, Total Due Current **{due_curr:,.2f}**।",
             f"- **পূর্ববর্তী বনাম বর্তমান:** সদস্য **{mem_diff:+.0f}**, সঞ্চয় **{sav_diff:+,.2f}**, ঋণস্থিতি **{loan_diff:+,.2f}**।",
         ]
         if otr_curr < 85:
-            lines.append(
-                f"- **OTR উন্নতির করণীয়:** {staff_title}-এর কিস্তি আদায়ের হার খুব কম; কেন্দ্রভিত্তিক কিস্তির ২ দিন আগে ফোন/ভিজিট রিমাইন্ডার দিন এবং শাখা ব্যবস্থাপকের সাথে যৌথ মাঠ ভিজিট করুন।"
-            )
+            lines.append(f"- **OTR উন্নতির করণীয়:** {staff_title}-এর কিস্তি আদায় কম; কেন্দ্রভিত্তিক ২ দিন আগে রিমাইন্ডার দিন এবং শাখা ব্যবস্থাপকের সাথে যৌথ মাঠ ভিজিট করুন।")
         elif otr_curr < 92:
-            lines.append(
-                f"- **OTR উন্নতির করণীয়:** {staff_title}কে অন্তত **৯২%+** OTR-এ নিতে সাপ্তাহিক ওভারডিউ তালিকা আলাদা করে সকালের রুট প্ল্যানে রাখুন।"
-            )
+            lines.append(f"- **OTR উন্নতির করণীয়:** {staff_title}কে অন্তত **৯২%+** OTR-এ নিতে সাপ্তাহিক ওভারডিউ তালিকা আলাদা করে সকালের রুট প্ল্যানে রাখুন।")
         else:
-            lines.append(
-                f"- **OTR ধরে রাখার করণীয়:** {staff_title} ভালো অবস্থানে আছেন; এই ধারাবাহিকতা বজায় রেখে নতুন সদস্যের মান যাচাই করুন।"
-            )
+            lines.append(f"- **OTR ধরে রাখার করণীয়:** {staff_title} ভালো অবস্থানে আছেন; এই ধারাবাহিকতা বজায় রেখে নতুন সদস্যের মান যাচাই করুন।")
 
         if par_curr > 25:
-            lines.append(
-                f"- **PAR কমানোর করণীয়:** {staff_title}-এর PAR ঝুঁকিপূর্ণ; মেয়াদোত্তীর্ণ ও চলমান বকেয়া আলাদা করে ১৫ দিনের বিশেষ রিকভারি ড্রাইভ ও অভিভাবক/কেন্দ্র কমিটির মাধ্যমে ফলোআপ করুন।"
-            )
+            lines.append(f"- **PAR কমানোর করণীয়:** {staff_title}-এর PAR ঝুঁকিপূর্ণ; ১৫ দিনের বিশেষ রিকভারি ড্রাইভ ও কেন্দ্র কমিটির মাধ্যমে ফলোআপ করুন।")
         elif par_curr > 15:
-            lines.append(
-                f"- **PAR কমানোর করণীয়:** {staff_title} যেন ২০%-এর নিচে নামতে পারেন সেজন্য নতুন ঋণ ছাড়ার আগে কিস্তি শৃঙ্খলা যাচাই করুন।"
-            )
+            lines.append(f"- **PAR কমানোর করণীয়:** {staff_title} যেন ২০%-এর নিচে নামতে পারেন সেজন্য নতুন ঋণ ছাড়ার আগে কিস্তি শৃঙ্খলা যাচাই করুন।")
 
-        if loan_diff > 0 and sav_diff < loan_diff * 0.25:
-            lines.append(
-                f"- **সঞ্চয় ও ঋণ ভারসাম্য:** {staff_title}-এর ঋণস্থিতি বৃদ্ধির তুলনায় সঞ্চয় প্রবৃদ্ধি কম; নিয়মিত সঞ্চয় আদায় ও সদস্য ধরে রাখার ওপর জোর দিন।"
-            )
         lines.append(
-            f"- **ভবিষ্যৎ পরিকল্পনা (পরবর্তী মাস):** {staff_title}-এর জন্য লক্ষ্য নির্ধারণ করুন—OTR **+{min(8.0, max(2.0, otr_gap * 0.5)):.1f} pp** বৃদ্ধি এবং PAR অন্তত **৩–৫ pp** কমানো।"
+            f"- **ভবিষ্যৎ পরিকল্পনা:** {staff_title}-এর পরবর্তী মাসের লক্ষ্য হোক OTR **+{min(8.0, max(2.0, otr_gap * 0.5)):.1f} pp** বৃদ্ধি এবং PAR অন্তত **৩–৫ pp** কমানো।"
         )
+        return "\n".join(lines)
+
+    if selected_branch != "সব শাখা (All Branches)":
+        branch_title = f"**{selected_branch}**"
+        worst_fo = df_branch.sort_values(["OTR_Curr", "PAR_Curr"], ascending=[True, False]).iloc[0]
+        best_fo = df_branch.sort_values(["OTR_Curr", "PAR_Curr"], ascending=[False, True]).iloc[0]
+        return "\n".join([
+            f"#### শাখাভিত্তিক পরামর্শ — {branch_title} (সব স্টাফ)",
+            f"- **সার্বিক চিত্র:** গড় OTR **{otr_curr:.2f}%** (ঘাটতি **{otr_gap:.2f} pp**), গড় PAR **{par_curr:.2f}%**, মোট বকেয়া **{due_curr:,.2f}**।",
+            f"- **সর্বোচ্চ নজরদারি প্রয়োজন:** **{worst_fo['Field Officer Name']}** (OTR {worst_fo['OTR_Curr']:.2f}%, PAR {worst_fo['PAR_Curr']:.2f}%)।",
+            f"- **সেরা পারফরমার:** **{best_fo['Field Officer Name']}** (OTR {best_fo['OTR_Curr']:.2f}%, PAR {best_fo['PAR_Curr']:.2f}%)।",
+            f"- **ভবিষ্যৎ পরিকল্পনা:** {branch_title}-এর পরবর্তী মাসে গড় OTR **>= 92%** লক্ষ্য রাখুন এবং সাপ্তাহিক বকেয়া রিভিউ করুন।",
+        ])
+
+    branch_rank = (
+        df_branch.groupby("Branch", as_index=False)
+        .agg(Avg_OTR=("OTR_Curr", "mean"), Avg_PAR=("PAR_Curr", "mean"), Total_Due=("Total_Due_Curr", "sum"))
+        .sort_values(["Avg_OTR", "Avg_PAR"], ascending=[True, False])
+    )
+    weakest_branch = branch_rank.iloc[0]
+    return "\n".join([
+        "#### সামগ্রিক পরামর্শ — সব শাখা ও সব স্টাফ",
+        f"- **সার্বিক চিত্র:** গড় OTR **{otr_curr:.2f}%** (ঘাটতি **{otr_gap:.2f} pp**), গড় PAR **{par_curr:.2f}%**, মোট বকেয়া **{due_curr:,.2f}**।",
+        f"- **সবচেয়ে দুর্বল শাখা:** **{weakest_branch['Branch']}** (গড় OTR {weakest_branch['Avg_OTR']:.2f}%, গড় PAR {weakest_branch['Avg_PAR']:.2f}%)।",
+        "- **আঞ্চলিক করণীয়:** PAR ২০%-এর বেশি থাকা শাখায় আলাদা রিকভারি টিম ও মাসিক FO কোচিং চালু করুন।",
+    ])
+
+
+# -----------------------------
+# Upload Files
+# -----------------------------
+uploaded_files = st.file_uploader(
+    "এক বা একাধিক PDF / Excel / CSV ফাইল আপলোড করুন",
+    type=["pdf", "xlsx", "xls", "csv", "tsv"],
+    accept_multiple_files=True,
+    key="main_uploader",
+)
+
+if not uploaded_files:
+    st.info("উপরের বক্স থেকে এক বা একাধিক শাখার Periodical Progress PDF, Excel বা CSV আপলোড করুন।")
+    st.stop()
+
+frames = []
+status_rows = []
+raw_pdf_texts = {}
+
+for f in uploaded_files:
+    raw = f.getvalue()
+    if f.name.lower

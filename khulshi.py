@@ -354,4 +354,4 @@ def build_rule_based_summary(
         elif otr_curr < 92:
             lines.append(f"- **OTR উন্নতির করণীয়:** {staff_title}কে অন্তত **৯২%+** OTR-এ নিতে সাপ্তাহিক ওভারডিউ তালিকা আলাদা করে সকালের রুট প্ল্যানে রাখুন।")
         else:
-            lines.append(f"- **OTR ধরে রাখার করণীয়:** {staff_title} ভালো অবস্থানে আছেন;
+            lines.append(f"- **OTR ধরে রাখার করণীয়:** {staff_title} ভালো অবস্থানে আছেন; এই ধারাবাহিকতা বজায় রেখে নতুন সদস্যের মান যাচাই করুন।")

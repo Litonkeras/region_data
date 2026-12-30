@@ -170,10 +170,26 @@ if df["_month_dt"].notna().sum() >= max(2, int(0.6 * len(df))):
 else:
     df["_period_key"] = df["_month_str"]
 
-periods = sorted(df["_period_key"].unique())
-if len(periods) < 2:
-    st.warning("পূর্ববর্তী মাসের সাথে তুলনা করার জন্য অন্তত ২টি মাসের ডেটা প্রয়োজন।")
-    st.stop()
+# Safe normalization before sorting periods
+df["_period_key"] = (
+    df["_period_key"]
+    .fillna("")
+    .astype(str)
+    .str.strip()
+)
+df = df[df["_period_key"] != ""]
+
+# Chronological sort if dates parse cleanly, otherwise safe string sort
+parsed_periods = pd.to_datetime(df["_period_key"], errors="coerce")
+if parsed_periods.notna().all():
+    periods = (
+        pd.DataFrame({"key": df["_period_key"], "dt": parsed_periods})
+        .drop_duplicates("key")
+        .sort_values("dt")["key"]
+        .tolist()
+    )
+else:
+    periods = sorted(df["_period_key"].unique(), key=lambda x: str(x))
 
 p1, p2 = st.columns(2)
 prev_period = p1.selectbox("পূর্ববর্তী মাস (Previous Month)", periods, index=len(periods) - 2)

@@ -1,4 +1,5 @@
 import io
+import os
 import re
 import zipfile
 from html.parser import HTMLParser
@@ -34,15 +35,41 @@ MANUAL_DEFAULTS = {
     "Savings": ("4005185", "4114722"),
     "Loan Outstanding": ("20629769.37", "20641123.35"),
     "Total Due (Total)": ("4188184.42", "4686909.28"),
-    "OTR Curr (Avg %)": (str(DEFAULT_OTR_PREV), "76.41"),
-    "PAR Curr (Avg %)": (str(DEFAULT_PAR_PREV), "37.34"),
+    "OTR Curr (Avg %)": ("100", "76.41"),
+    "PAR Curr (Avg %)": ("0", "37.34"),
 }
 
-NUMERIC_COLS = [
-    "Member_Prev", "Member_Curr", "Savings_Prev", "Savings_Curr",
-    "Loan_Prev", "Loan_Curr", "Due_Prev_Total", "Total_Due_Curr",
-    "OTR_Prev", "OTR_Curr", "PAR_Prev", "PAR_Curr",
-]
+MANUAL_STAFF_TEMPLATE = pd.DataFrame([
+    {
+        "Branch": "Khulshi",
+        "Period": "Manual Entry",
+        "Borrower_No": "",
+        "Loan_No": "",
+        "Field Officer Name": "Staff 1",
+        "Member_Prev": 476.0,
+        "Member_Curr": 484.0,
+        "Savings_Prev": 4005185.0,
+        "Savings_Curr": 4114722.0,
+        "Loan_Prev": 20629769.37,
+        "Loan_Curr": 20641123.35,
+        "Due_Prev_Total": 4188184.42,
+        "Total_Due_Curr": 4686909.28,
+        "OTR_Prev": DEFAULT_OTR_PREV,
+        "OTR_Curr": 76.41,
+        "PAR_Prev": DEFAULT_PAR_PREV,
+        "PAR_Curr": 37.34,
+    }
+])
+
+COLUMN_ALIASES = {
+    "borrower_no": ["borrowerno", "borrowerid", "memberid", "clientid", "pin", "mbrid"],
+    "loan_no": ["loanno", "loanid", "accountno", "loanac", "disbursementno"],
+    "member_balance": ["memberbalance", "membercurr", "currmember", "member", "activemember"],
+    "savings_balance": ["savingsbalance", "savingscurr", "currsavings", "savings"],
+    "loan_outstanding": ["loanoutstanding", "loancurr", "outstanding", "loan", "principaloutstanding"],
+    "otr": ["otrcurr", "otr", "ontimerecovery", "otrpercent"],
+    "par": ["parcurr", "par", "portfolioatrisk", "parpercent"],
+}
 
 
 # ---------------------------------------------------------------------------
@@ -64,20 +91,20 @@ class _GridHTMLTableParser(HTMLParser):
         self._cell_colspan = 1
         self._cell_rowspan = 1
 
-    def _ensure_cell(self, r_idx: int, c_idx: int):
-        while len(self._grid) <= r_idx:
-            self._grid.append([])
-        while len(self._grid[r_idx]) <= c_idx:
-            self._grid[r_idx].append("")
-
     def _place_cell(self, row_idx: int, text: str, colspan: int, rowspan: int):
-        self._ensure_cell(row_idx, 0)
+        while len(self._grid) <= row_idx:
+            self._grid.append([])
         row = self._grid[row_idx]
         col_idx = 0
-        guard = 0
-        while guard < 500:
-            guard += 1
-            self._ensure_cell(row_idx, col_idx)
+
+        def ensure_col(r_idx: int, c_idx: int):
+            while len(self._grid) <= r_idx:
+                self._grid.append([])
+            while len(self._grid[r_idx]) <= c_idx:
+                self._grid[r_idx].append("")
+
+        while True:
+            ensure_col(row_idx, col_idx)
             if (row_idx, col_idx) in self._span_carry:
                 row[col_idx] = self._span_carry.pop((row_idx, col_idx))
                 col_idx += 1
@@ -90,7 +117,7 @@ class _GridHTMLTableParser(HTMLParser):
             for dr in range(rowspan):
                 target_r = row_idx + dr
                 target_c = col_idx + dc
-                self._ensure_cell(target_r, target_c)
+                ensure_col(target_r, target_c)
                 if dr == 0:
                     self._grid[target_r][target_c] = text
                 else:
@@ -108,16 +135,15 @@ class _GridHTMLTableParser(HTMLParser):
             self._row_idx = 0
         elif self._in_table and t == "tr":
             self._in_row = True
-            self._ensure_cell(self._row_idx, 0)
         elif self._in_row and t in ("td", "th"):
             self._in_cell = True
             self._cell_buf = []
             try:
-                self._cell_colspan = max(1, min(50, int(str(attr_map.get("colspan", "1")).strip())))
+                self._cell_colspan = max(1, int(str(attr_map.get("colspan", "1")).strip()))
             except ValueError:
                 self._cell_colspan = 1
             try:
-                self._cell_rowspan = max(1, min(50, int(str(attr_map.get("rowspan", "1")).strip())))
+                self._cell_rowspan = max(1, int(str(attr_map.get("rowspan", "1")).strip()))
             except ValueError:
                 self._cell_rowspan = 1
 
@@ -133,7 +159,8 @@ class _GridHTMLTableParser(HTMLParser):
             pending = [k for k in self._span_carry if k[0] == self._row_idx]
             for r_i, c_i in sorted(pending):
                 val = self._span_carry.pop((r_i, c_i))
-                self._ensure_cell(r_i, c_i)
+                while len(self._grid[r_i]) <= c_i:
+                    self._grid[r_i].append("")
                 if self._grid[r_i][c_i] == "":
                     self._grid[r_i][c_i] = val
             self._row_idx += 1
@@ -160,7 +187,6 @@ class _GridHTMLTableParser(HTMLParser):
 def _parse_html_tables_stdlib(html_text: str) -> tuple[list[pd.DataFrame], str]:
     parser = _GridHTMLTableParser()
     parser.feed(html_text)
-    parser.close()
     dfs = [pd.DataFrame(tbl) for tbl in parser.tables if tbl]
     header_info = " | ".join(dict.fromkeys(parser.header_texts))[:300]
     return dfs, header_info
@@ -181,7 +207,7 @@ def _parse_typed_number(raw_val) -> float:
     if _is_missing_scalar(raw_val):
         return np.nan
     s = str(raw_val).strip()
-    if not s or s in {"-", "—", "nan", "None", ""}:
+    if not s or s in {"-", "—", "nan", "None"}:
         return np.nan
     s = s.replace(",", "")
     s = re.sub(r"[^\d.\-]", "", s)
@@ -225,9 +251,9 @@ def find_col(cols, cands: list[str]):
 def _safe_growth(curr: pd.Series, prev: pd.Series) -> pd.Series:
     curr_num = pd.to_numeric(curr, errors="coerce")
     prev_num = pd.to_numeric(prev, errors="coerce")
-    mask = prev_num.notna() & (prev_num != 0) & curr_num.notna()
+    mask = prev_num.notna() & (prev_num > 0) & curr_num.notna()
     out = pd.Series(np.nan, index=curr_num.index, dtype="float64")
-    out.loc[mask] = ((curr_num.loc[mask] - prev_num.loc[mask]) / prev_num.loc[mask].abs()) * 100.0
+    out.loc[mask] = ((curr_num.loc[mask] - prev_num.loc[mask]) / prev_num.loc[mask]) * 100.0
     return out.round(2)
 
 
@@ -453,34 +479,44 @@ def _extract_flat_from_sheet(raw_df: pd.DataFrame, branch_label: str) -> pd.Data
         return pd.DataFrame()
     df.columns = header_row
 
-    def col_or_series(col_name, numeric: bool = False):
+    def col_or_series(col_name, numeric: bool = False, default_str: str = "Unknown"):
         if col_name is None or col_name not in df.columns:
             return (
                 pd.Series(np.nan, index=df.index, dtype="float64")
                 if numeric
-                else pd.Series("Unknown", index=df.index, dtype="object")
+                else pd.Series(default_str, index=df.index, dtype="object")
             )
         s = df[col_name]
         if isinstance(s, pd.DataFrame):
             s = s.iloc[:, 0]
-        return s.map(to_num) if numeric else s.map(lambda x: "Unknown" if _is_missing_scalar(x) or pd.isna(x) else str(x).strip())
+        return (
+            s.map(to_num)
+            if numeric
+            else s.map(lambda x: default_str if _is_missing_scalar(x) or pd.isna(x) else re.sub(r"\.0$", "", str(x).strip()))
+        )
+
+    mem_curr = col_or_series(find_col(df.columns, ["membercurr", "currmember"] + COLUMN_ALIASES["member_balance"]), True)
+    sav_curr = col_or_series(find_col(df.columns, ["savingscurr", "currsavings"] + COLUMN_ALIASES["savings_balance"]), True)
+    loan_curr = col_or_series(find_col(df.columns, ["loancurr"] + COLUMN_ALIASES["loan_outstanding"]), True)
 
     out = pd.DataFrame({
         "Branch": pd.Series(str(branch_label), index=df.index, dtype="object"),
         "Period": pd.Series("Uploaded Tabular", index=df.index, dtype="object"),
-        "Field Officer Name": col_or_series(find_col(df.columns, ["fieldofficername", "officername", "staffname", "name"]), False),
+        "Borrower_No": col_or_series(find_col(df.columns, COLUMN_ALIASES["borrower_no"]), False, ""),
+        "Loan_No": col_or_series(find_col(df.columns, COLUMN_ALIASES["loan_no"]), False, ""),
+        "Field Officer Name": col_or_series(find_col(df.columns, ["fieldofficername", "officername", "staffname", "name"]), False, "Unknown"),
         "Member_Prev": col_or_series(find_col(df.columns, ["memberprev", "prevmember", "prev"]), True),
-        "Member_Curr": col_or_series(find_col(df.columns, ["membercurr", "currmember", "member"]), True),
+        "Member_Curr": mem_curr,
         "Savings_Prev": col_or_series(find_col(df.columns, ["savingsprev", "prevsavings"]), True),
-        "Savings_Curr": col_or_series(find_col(df.columns, ["savingscurr", "currsavings", "savings"]), True),
+        "Savings_Curr": sav_curr,
         "Loan_Prev": col_or_series(find_col(df.columns, ["loanprev", "prevloan"]), True),
-        "Loan_Curr": col_or_series(find_col(df.columns, ["loancurr", "loan"]), True),
+        "Loan_Curr": loan_curr,
         "Due_Prev_Total": col_or_series(find_col(df.columns, ["dueprev", "totaldueprevious", "previousdue"]), True),
         "Total_Due_Curr": col_or_series(find_col(df.columns, ["totalduecurrent", "totaldue", "due"]), True),
         "OTR_Prev": pd.Series(DEFAULT_OTR_PREV, index=df.index, dtype="float64"),
-        "OTR_Curr": col_or_series(find_col(df.columns, ["otrcurr", "otr"]), True),
+        "OTR_Curr": col_or_series(find_col(df.columns, COLUMN_ALIASES["otr"]), True),
         "PAR_Prev": pd.Series(DEFAULT_PAR_PREV, index=df.index, dtype="float64"),
-        "PAR_Curr": col_or_series(find_col(df.columns, ["parcurr", "par"]), True),
+        "PAR_Curr": col_or_series(find_col(df.columns, COLUMN_ALIASES["par"]), True),
     })
     num_cols = ["Member_Prev", "Member_Curr", "Savings_Prev", "Savings_Curr", "Loan_Prev", "Loan_Curr", "Total_Due_Curr", "OTR_Curr", "PAR_Curr"]
     return out[out[num_cols].notna().any(axis=1)].copy()
@@ -687,7 +723,11 @@ def enrich_metrics(df: pd.DataFrame) -> pd.DataFrame:
     df["Field Officer Name"] = df["Field Officer Name"].map(
         lambda x: "Unknown" if _is_missing_scalar(x) or pd.isna(x) else str(x).strip()
     )
-    for c in NUMERIC_COLS:
+    for c in [
+        "Member_Prev", "Member_Curr", "Savings_Prev", "Savings_Curr",
+        "Loan_Prev", "Loan_Curr", "Due_Prev_Total", "Total_Due_Curr",
+        "OTR_Prev", "OTR_Curr", "PAR_Prev", "PAR_Curr",
+    ]:
         if c not in df.columns:
             df[c] = np.nan
         df[c] = pd.to_numeric(df[c], errors="coerce")
@@ -821,6 +861,18 @@ uploaded_files = st.file_uploader(
     accept_multiple_files=True,
 )
 
+with st.expander("✍️ ম্যানুয়ালি ডেটা টাইপ করে বসান (স্টাফ / শাখা)", expanded=False):
+    use_manual_entry = st.checkbox(
+        "ম্যানুয়াল এন্ট্রি ড্যাশবোর্ডে যুক্ত করুন (ফাইল না থাকলেও কাজ করবে)",
+        value=False,
+    )
+    edited_manual_df = st.data_editor(
+        MANUAL_STAFF_TEMPLATE,
+        num_rows="dynamic",
+        use_container_width=True,
+        key="manual_staff_editor",
+    )
+
 all_frames = []
 debug_logs = []
 
@@ -830,6 +882,15 @@ if uploaded_files:
             debug_logs.append(dbg)
             if df_part is not None and not df_part.empty:
                 all_frames.append(df_part)
+
+if use_manual_entry and edited_manual_df is not None and not edited_manual_df.empty:
+    manual_clean = edited_manual_df.copy()
+    manual_clean["Branch"] = manual_clean["Branch"].fillna("Manual Branch").astype(str).str.strip()
+    manual_clean["Field Officer Name"] = manual_clean["Field Officer Name"].fillna("Manual Staff").astype(str).str.strip()
+    manual_clean["Period"] = manual_clean.get("Period", "Manual Entry")
+    manual_clean["OTR_Prev"] = pd.to_numeric(manual_clean.get("OTR_Prev", DEFAULT_OTR_PREV), errors="coerce").fillna(DEFAULT_OTR_PREV)
+    manual_clean["PAR_Prev"] = pd.to_numeric(manual_clean.get("PAR_Prev", DEFAULT_PAR_PREV), errors="coerce").fillna(DEFAULT_PAR_PREV)
+    all_frames.append(manual_clean)
 
 with st.expander("পার্সিং ডায়াগনস্টিকস / লগ", expanded=False):
     if debug_logs:
@@ -861,15 +922,12 @@ if filtered.empty:
 
 summary_comp = build_summary_comp(filtered)
 st.subheader(f"সারসংক্ষেপ তুলনা — {selected_branch}")
-st.dataframe(
-    style_diff(summary_comp, ["Diff"]),
-    use_container_width=True,
-)
+st.dataframe(style_diff(summary_comp, ["Diff"]), use_container_width=True)
 st.markdown(build_summary_from_comp(summary_comp, selected_branch))
 
 st.subheader("স্টাফ / ফিল্ড অফিসারভিত্তিক বিস্তারিত")
 display_cols = [
-    "Branch", "Field Officer Name",
+    "Branch", "Borrower_No", "Loan_No", "Field Officer Name",
     "Member_Prev", "Member_Curr", "Member_Diff",
     "Savings_Prev", "Savings_Curr", "Savings_Diff", "Savings_Growth_%",
     "Loan_Prev", "Loan_Curr", "Loan_Diff",

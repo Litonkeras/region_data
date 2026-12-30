@@ -1,378 +1,281 @@
 import io
-import numpy as np
-import openpyxl
 import pandas as pd
 import streamlit as st
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.utils import get_column_letter
+from openpyxl.formatting.rule import CellIsRule
 
 st.set_page_config(
-    page_title="12-Month Report Dashboard (No-Chart)",
-    page_icon="📋",
+    page_title="Monthly Progress Dashboard",
     layout="wide",
+    initial_sidebar_state="expanded"
 )
 
-MONTH_LABELS = [
-    "Jul-26", "Aug-26", "Sep-26", "Oct-26", "Nov-26", "Dec-26",
-    "Jan-27", "Feb-27", "Mar-27", "Apr-27", "May-27", "Jun-27",
-]
+st.title("📊 Monthly Progress & Achievement Dashboard")
+st.caption("যেকোনো মাসের Excel রিপোর্ট আপলোড করুন এবং আগের মাসের সাথে বর্তমান মাসের অগ্রগতি ও অর্জনের হার (%) দেখুন।")
 
-LOWER_IS_BETTER = {"Due", "Total Due", "PAR", "Total Expense", "Savings Refund"}
-RATE_COMPONENTS = {"OTR", "PAR"}
-
-
-def _to_float(val):
-    if val is None or (isinstance(val, float) and np.isnan(val)):
-        return np.nan
-    if isinstance(val, (int, float, np.number)):
-        return float(val)
-    s = str(val).strip().replace(",", "")
-    if s == "" or s == "-":
-        return np.nan
-    try:
-        return float(s)
-    except ValueError:
-        return np.nan
-
-
-def parse_input_sheet(file_bytes: bytes):
-    """Parse 'ডাটা ইনপুট' (or Sheet2 fallback) and compute monthly totals + averages for OTR/PAR."""
-    wb_val = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
-    wb_form = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=False)
-
-    sheet_name = None
-    for candidate in ["ডাটা ইনপুট", "Sheet2"]:
-        if candidate in wb_val.sheetnames:
-            sheet_name = candidate
-            break
-    if sheet_name is None:
-        sheet_name = wb_val.sheetnames[-1]
-
-    ws_v = wb_val[sheet_name]
-    ws_f = wb_form[sheet_name]
-
-    # Locate month blocks by 'Branch Name' in column B (col 2)
-    blocks = []
-    for r in range(1, ws_v.max_row + 1):
-        b_val = ws_v.cell(r, 2).value
-        if b_val and str(b_val).strip().lower() == "branch name":
-            headers = {}
-            for c in range(3, ws_v.max_column + 1):
-                h = ws_v.cell(r, c).value
-                if h is not None and str(h).strip() != "":
-                    headers[c] = str(h).strip()
-
-            branch_rows = []
-            total_row = None
-            for rr in range(r + 1, min(r + 20, ws_v.max_row + 1)):
-                lbl = ws_v.cell(rr, 2).value
-                if lbl is None:
-                    continue
-                lbl_s = str(lbl).strip().lower()
-                if lbl_s == "total":
-                    total_row = rr
-                    break
-                if lbl_s != "":
-                    branch_rows.append(rr)
-
-            month_date = ws_v.cell(r, 1).value
-            blocks.append({
-                "header_row": r,
-                "month_date": month_date,
-                "headers": headers,
-                "branch_rows": branch_rows,
-                "total_row": total_row,
-            })
-
-    if not blocks:
-        raise ValueError("Could not find monthly 'Branch Name' blocks in the input sheet.")
-
-    first_headers = blocks[0]["headers"]
-    comp_cols = sorted(first_headers.keys())
-    components = [first_headers[c] for c in comp_cols]
-
-    # Build monthly summary matrix (components x 12 months)
-    summary_data = {comp: [] for comp in components}
-    branch_records = []
-
-    for idx, blk in enumerate(blocks[:12]):
-        m_label = MONTH_LABELS[idx] if idx < len(MONTH_LABELS) else f"M-{idx+1}"
-        b_rows = blk["branch_rows"]
-        t_row = blk["total_row"]
-
-        for c in comp_cols:
-            comp = first_headers[c]
-            vals = [_to_float(ws_v.cell(br, c).value) for br in b_rows]
-            clean_vals = [v for v in vals if not np.isnan(v)]
-
-            if comp in RATE_COMPONENTS:
-                # Average across branches (matches v8_3 / v8_4 requirement)
-                val = float(np.mean(clean_vals)) if clean_vals else 0.0
-            else:
-                if t_row is not None:
-                    tv = _to_float(ws_v.cell(t_row, c).value)
-                    f_tv = ws_f.cell(t_row, c).value
-                    # Use cached total if numeric; otherwise sum branches
-                    if not np.isnan(tv) and not (isinstance(f_tv, str) and f_tv.startswith("=") and tv == 0 and clean_vals):
-                        val = tv
-                    else:
-                        val = float(np.sum(clean_vals)) if clean_vals else 0.0
-                else:
-                    val = float(np.sum(clean_vals)) if clean_vals else 0.0
-
-            summary_data[comp].append(val)
-
-        for br in b_rows:
-            rec = {"Month": m_label, "Branch": str(ws_v.cell(br, 2).value).strip()}
-            for c in comp_cols:
-                rec[first_headers[c]] = _to_float(ws_v.cell(br, c).value)
-            branch_records.append(rec)
-
-    cols_used = MONTH_LABELS[: len(blocks[:12])]
-    summary_df = pd.DataFrame.from_dict(summary_data, orient="index", columns=cols_used)
-    summary_df.index.name = "Component"
-
-    # Also read optional Annual Target from 'মাসিক সারসংক্ষেপ' or 'Sheet1' if present
-    targets = {}
-    for s_name in ["মাসিক সারসংক্ষেপ", "Sheet1"]:
-        if s_name in wb_val.sheetnames:
-            ws_s = wb_val[s_name]
-            for r in range(3, ws_s.max_row + 1):
-                comp_name = ws_s.cell(r, 1).value
-                tgt_val = _to_float(ws_s.cell(r, 15).value)
-                if comp_name and not np.isnan(tgt_val):
-                    targets[str(comp_name).strip()] = tgt_val
-            break
-
-    branches_df = pd.DataFrame(branch_records)
-    return summary_df, targets, branches_df, sheet_name
-
-
-def style_status(val):
-    if "Better" in str(val):
-        return "background-color: #D1FAE5; color: #065F46; font-weight: 600;"
-    if "Worse" in str(val):
-        return "background-color: #FEE2E2; color: #991B1B; font-weight: 600;"
-    return "background-color: #F1F5F9; color: #475569;"
-
-
-def style_signed_num(val):
-    try:
-        v = float(val)
-    except (TypeError, ValueError):
-        return ""
-    if v > 0:
-        return "color: #065F46; font-weight: 600;"
-    if v < 0:
-        return "color: #991B1B; font-weight: 600;"
-    return "color: #475569;"
-
-
-def main():
-    st.title("📋 ১২ মাসের রিপোর্ট ড্যাশবোর্ড (গ্রাফ ছাড়া)")
-    st.caption("Excel ফাইল আপলোড করলেই মাসিক সারসংক্ষেপ, অর্জনের হার, গ্রোথ % এবং মাস-ভিত্তিক তুলনা স্বয়ংক্রিয়ভাবে আপডেট হয়।")
-
-    uploaded = st.file_uploader(
-        "Excel ফাইল আপলোড করুন (.xlsx)",
-        type=["xlsx"],
-        help="ডাটা ইনপুট (বা Sheet2) সিটসহ যেকোনো সামঞ্জস্যপূর্ণ Excel ফাইল আপলোড করুন।",
+with st.sidebar:
+    st.header("📂 Data Input")
+    uploaded_file = st.file_uploader(
+        "Excel ফাইল আপলোড করুন (.xlsx / .xls)",
+        type=["xlsx", "xls"]
+    )
+    st.markdown("---")
+    st.markdown(
+        "**নোট:** আপলোড করা ফাইলের ডেটা ফরম্যাট `Total Monthly Progress Report.xlsx`-এর মতো হলে "
+        "সব কলাম স্বয়ংক্রিয়ভাবে রিড হবে।"
     )
 
-    default_path = "July26-June27_Report_Dashboard-v8_4_2.xlsx"
-    file_bytes = None
-    source_label = ""
 
-    if uploaded is not None:
-        file_bytes = uploaded.getvalue()
-        source_label = f"আপলোডকৃত ফাইল: {uploaded.name}"
-    else:
-        for fallback in [default_path, "July26-June27_Report_Dashboard-v8_4.xlsx"]:
-            try:
-                with open(fallback, "rb") as f:
-                    file_bytes = f.read()
-                source_label = f"ডিফল্ট ফাইল: {fallback}"
+def parse_report_excel(file_obj, sheet_name):
+    raw_df = pd.read_excel(file_obj, sheet_name=sheet_name, header=None)
+
+    # Find first data row (where column 0 has a branch name and col 1 is numeric)
+    start_row = None
+    for idx in range(len(raw_df)):
+        val0 = raw_df.iloc[idx, 0]
+        val1 = raw_df.iloc[idx, 1]
+        if pd.notna(val0) and str(val0).strip() not in ("", "Branch", "NaN", "TOTAL", "Total"):
+            if pd.notna(pd.to_numeric(val1, errors="coerce")):
+                start_row = idx
                 break
-            except FileNotFoundError:
-                continue
 
-    if file_bytes is None:
-        st.warning("কোনো Excel ফাইল পাওয়া যায়নি। অনুগ্রহ করে একটি .xlsx ফাইল আপলোড করুন।")
-        return
+    if start_row is None:
+        return None
 
-    try:
-        summary_df, targets, branches_df, parsed_sheet = parse_input_sheet(file_bytes)
-    except Exception as exc:
-        st.error(f"ফাইল পার্স করতে সমস্যা হয়েছে: {exc}")
-        return
+    rows = []
+    for i in range(start_row, len(raw_df)):
+        row = raw_df.iloc[i]
+        branch = row[0]
+        if pd.isna(branch):
+            # Stop at Total row (where Branch is NaN)
+            break
+        branch_str = str(branch).strip()
+        if branch_str.upper() in ("TOTAL", "GRAND TOTAL"):
+            break
 
-    st.info(f"{source_label}  |  উৎস সিট: **{parsed_sheet}**  |  কম্পোনেন্ট: **{len(summary_df)}**")
+        def num(col_idx):
+            if col_idx >= len(row):
+                return 0.0
+            v = pd.to_numeric(row[col_idx], errors="coerce")
+            return 0.0 if pd.isna(v) else float(v)
 
-    months = list(summary_df.columns)
-    components = list(summary_df.index)
-
-    # Sidebar controls (no charts anywhere)
-    st.sidebar.header("ফিল্টার ও সেটিংস")
-    base_month = st.sidebar.selectbox("Base Month (শুরুর মাস)", months, index=0)
-    comp_month = st.sidebar.selectbox(
-        "Compare Month (তুলনার মাস)",
-        months,
-        index=1 if len(months) > 1 else 0,
-    )
-    selected_comps = st.sidebar.multiselect(
-        "কম্পোনেন্ট ফিল্টার",
-        components,
-        default=components,
-    )
-    if not selected_comps:
-        selected_comps = components
-
-    target_multiplier = st.sidebar.number_input(
-        "ডিফল্ট টার্গেট মাল্টিপ্লায়ার (ফাইলে টার্গেট না থাকলে)",
-        min_value=0.1,
-        max_value=5.0,
-        value=1.10,
-        step=0.05,
-    )
-
-    # Compute Annual/12M Total or Avg, Target, Achievement %, Avg MoM Growth %
-    summary_calc = summary_df.loc[selected_comps].copy()
-    total_avg_12m = []
-    target_vals = []
-    ach_pcts = []
-    avg_mom_pcts = []
-    overall_growth_pcts = []
-
-    for comp in selected_comps:
-        row_vals = summary_df.loc[comp].values.astype(float)
-        if comp in RATE_COMPONENTS:
-            tot_val = float(np.nanmean(row_vals))
-            tgt_val = targets.get(comp, 100.0 if comp == "OTR" else 20.0)
-        else:
-            tot_val = float(np.nansum(row_vals))
-            tgt_val = targets.get(comp, tot_val * target_multiplier)
-
-        ach = (tot_val / tgt_val) if tgt_val not in (0, None) and not np.isnan(tgt_val) else 0.0
-
-        mom_diffs = []
-        for i in range(1, len(row_vals)):
-            prev = row_vals[i - 1]
-            curr = row_vals[i]
-            if prev != 0 and not np.isnan(prev) and not np.isnan(curr):
-                mom_diffs.append((curr - prev) / abs(prev))
-        avg_mom = float(np.mean(mom_diffs)) if mom_diffs else 0.0
-
-        first_v, last_v = row_vals[0], row_vals[-1]
-        ov_growth = ((last_v - first_v) / abs(first_v)) if first_v != 0 else 0.0
-
-        total_avg_12m.append(tot_val)
-        target_vals.append(tgt_val)
-        ach_pcts.append(ach)
-        avg_mom_pcts.append(avg_mom)
-        overall_growth_pcts.append(ov_growth)
-
-    # Top KPI row (text/numbers only, zero charts)
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("মোট কম্পোনেন্ট", f"{len(selected_comps)}")
-    k2.metric("গড় অর্জনের হার", f"{np.mean(ach_pcts) * 100:.1f}%")
-    k3.metric("গড় মাসিক গ্রোথ (MoM)", f"{np.mean(avg_mom_pcts) * 100:+.1f}%")
-    k4.metric(f"{comp_month} বনাম {base_month} গড় গ্রোথ", f"{np.mean(overall_growth_pcts) * 100:+.1f}%")
-
-    tab1, tab2, tab3, tab4 = st.tabs([
-        "মাস-ভিত্তিক তুলনা",
-        "১২ মাসের ম্যাট্রিক্স",
-        "অর্জনের হার ও পার্থক্য",
-        "শাখাভিত্তিক ডাটা",
-    ])
-
-    with tab1:
-        st.subheader(f"পাশাপাশি তুলনা: {base_month} বনাম {comp_month}")
-        status_filter = st.radio(
-            "ফলাফল ফিল্টার",
-            ["সব", "Better (ভালো)", "Worse (মন্দ)", "Same (সমান)"],
-            horizontal=True,
-        )
-
-        rows = []
-        for comp in selected_comps:
-            b_val = float(summary_df.loc[comp, base_month])
-            c_val = float(summary_df.loc[comp, comp_month])
-            diff = c_val - b_val
-            pct = (diff / abs(b_val)) if b_val != 0 else 0.0
-            if comp in LOWER_IS_BETTER:
-                status = "Better (ভালো)" if diff < 0 else ("Worse (মন্দ)" if diff > 0 else "Same (সমান)")
-            else:
-                status = "Better (ভালো)" if diff > 0 else ("Worse (মন্দ)" if diff < 0 else "Same (সমান)")
-            direction = "▲ Higher" if diff > 0 else ("▼ Lower" if diff < 0 else "— Same")
-            rows.append({
-                "Component": comp,
-                base_month: b_val,
-                comp_month: c_val,
-                "Difference (+/-)": diff,
-                "Change (%)": pct * 100.0,
-                "Result Status": status,
-                "Direction": direction,
-            })
-
-        cmp_df = pd.DataFrame(rows)
-        if status_filter != "সব":
-            cmp_df = cmp_df[cmp_df["Result Status"] == status_filter]
-
-        styled_cmp = cmp_df.style.format({
-            base_month: "{:,.2f}",
-            comp_month: "{:,.2f}",
-            "Difference (+/-)": "{:+,.2f}",
-            "Change (%)": "{:+.1f}%",
-        }).map(style_status, subset=["Result Status"]).map(style_signed_num, subset=["Difference (+/-)", "Change (%)"])
-        st.dataframe(styled_cmp, use_container_width=True, hide_index=True)
-
-    with tab2:
-        st.subheader("১২ মাসের সারসংক্ষেপ (OTR ও PAR শাখাভিত্তিক গড়)")
-        disp_sum = summary_calc.copy()
-        disp_sum["Total / Avg (12M)"] = total_avg_12m
-        disp_sum["Target"] = target_vals
-        disp_sum["Achievement %"] = [a * 100.0 for a in ach_pcts]
-        disp_sum["Avg MoM Growth %"] = [g * 100.0 for g in avg_mom_pcts]
-
-        fmt_map = {m: "{:,.2f}" for m in months}
-        fmt_map.update({
-            "Total / Avg (12M)": "{:,.2f}",
-            "Target": "{:,.2f}",
-            "Achievement %": "{:.1f}%",
-            "Avg MoM Growth %": "{:+.1f}%",
+        rows.append({
+            "Branch": branch_str,
+            "Mem_Prev": num(1),
+            "Mem_Curr": num(2),
+            "Mem_In": num(4),
+            "Mem_Out": num(5),
+            "Sav_Prev": num(7),
+            "Sav_Curr": num(8),
+            "LoanOS_Prev": num(10),
+            "LoanOS_Curr": num(11),
+            "LoanNo_Prev": num(13),
+            "LoanNo_Curr": num(14),
+            "BorNo_Prev": num(16),
+            "BorNo_Curr": num(17),
+            "DueCurr_Amt_Prev": num(20),
+            "DueExp_Amt_Prev": num(22),
+            "DueTot_Amt_Prev": num(24),
+            "DueCurr_Amt_Curr": num(26),
+            "DueExp_Amt_Curr": num(28),
+            "DueTot_Amt_Curr": num(30),
+            "OTR_Curr": num(37),
+            "PAR_Curr": num(38),
         })
-        st.dataframe(disp_sum.style.format(fmt_map), use_container_width=True)
 
-    with tab3:
-        st.subheader("মাস-ভিত্তিক অর্জনের হার (%) ও সংখ্যায় কম/বেশি (+/-)")
-        monthly_tgt = pd.Series(target_vals, index=selected_comps) / 12.0
-        ach_matrix = summary_calc.div(monthly_tgt, axis=0) * 100.0
-        st.markdown("**১. মাসিক অর্জনের হার (%)**")
-        st.dataframe(ach_matrix.style.format("{:.1f}%"), use_container_width=True)
+    return pd.DataFrame(rows)
 
-        diff_matrix = pd.DataFrame(index=selected_comps)
-        diff_matrix[f"{months[0]} (Base)"] = summary_calc[months[0]]
-        for i in range(1, len(months)):
-            diff_matrix[f"{months[i]} vs {months[i-1]}"] = summary_calc[months[i]] - summary_calc[months[i - 1]]
-        st.markdown("**২. সংখ্যায় কম/বেশি (MoM Difference)**")
-        st.dataframe(
-            diff_matrix.style.format("{:+,.2f}").map(style_signed_num),
-            use_container_width=True,
+
+def pct_rate(curr, prev):
+    if prev == 0:
+        return 0.0
+    return ((curr - prev) / prev) * 100.0
+
+
+def style_change(val, reverse=False):
+    if pd.isna(val) or val == 0:
+        return ""
+    if not reverse:
+        if val > 0:
+            return "background-color: #E6F4EA; color: #137333; font-weight: bold;"
+        return "background-color: #FCE8E6; color: #C5221F; font-weight: bold;"
+    else:
+        if val < 0:
+            return "background-color: #E6F4EA; color: #137333; font-weight: bold;"
+        return "background-color: #FCE8E6; color: #C5221F; font-weight: bold;"
+
+
+def build_excel_download(df):
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Dashboard"
+
+    navy = "1B365D"
+    teal = "2E6B62"
+    border_c = "D0D7DE"
+    thin = Side(style="thin", color=border_c)
+    border_all = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    headers = [
+        "Branch",
+        "Mem Prev", "Mem Curr", "Mem Change", "Mem Rate (%)",
+        "Savings Prev", "Savings Curr", "Sav Change", "Sav Rate (%)",
+        "Loan OS Prev", "Loan OS Curr", "Loan Change", "Loan Rate (%)",
+        "Bor Prev", "Bor Curr", "Bor Change", "Bor Rate (%)",
+        "Due Prev", "Due Curr", "Due Change", "Due Rate (%)",
+        "OTR Curr (%)", "PAR Curr (%)"
+    ]
+    ws.append(headers)
+    for col_idx in range(1, len(headers) + 1):
+        c = ws.cell(row=1, column=col_idx)
+        c.font = Font(bold=True, color="FFFFFF")
+        c.fill = PatternFill(start_color=navy if col_idx <= 13 else teal, fill_type="solid")
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        c.border = border_all
+
+    for r_idx, row in df.iterrows():
+        excel_r = r_idx + 2
+        vals = [
+            row["Branch"],
+            row["Mem_Prev"], row["Mem_Curr"], f"=C{excel_r}-B{excel_r}", f"=IFERROR((C{excel_r}-B{excel_r})/B{excel_r},0)",
+            row["Sav_Prev"], row["Sav_Curr"], f"=G{excel_r}-F{excel_r}", f"=IFERROR((G{excel_r}-F{excel_r})/F{excel_r},0)",
+            row["LoanOS_Prev"], row["LoanOS_Curr"], f"=K{excel_r}-J{excel_r}", f"=IFERROR((K{excel_r}-J{excel_r})/J{excel_r},0)",
+            row["BorNo_Prev"], row["BorNo_Curr"], f"=O{excel_r}-N{excel_r}", f"=IFERROR((O{excel_r}-N{excel_r})/N{excel_r},0)",
+            row["DueTot_Amt_Prev"], row["DueTot_Amt_Curr"], f"=S{excel_r}-R{excel_r}", f"=IFERROR((S{excel_r}-R{excel_r})/R{excel_r},0)",
+            row["OTR_Curr"] / 100.0, row["PAR_Curr"] / 100.0
+        ]
+        ws.append(vals)
+        for col_idx in range(1, len(vals) + 1):
+            c = ws.cell(row=excel_r, column=col_idx)
+            c.border = border_all
+            if col_idx in (5, 9, 13, 17, 21):
+                c.number_format = "+0.00%;-0.00%;0.00%"
+            elif col_idx in (22, 23):
+                c.number_format = "0.00%"
+            elif col_idx > 1:
+                c.number_format = "#,##0"
+
+    last_data_r = len(df) + 1
+    green_fill = PatternFill(start_color="E6F4EA", fill_type="solid")
+    red_fill = PatternFill(start_color="FCE8E6", fill_type="solid")
+    green_rule = CellIsRule(operator="greaterThan", formula=["0"], fill=green_fill, font=Font(color="137333", bold=True))
+    red_rule = CellIsRule(operator="lessThan", formula=["0"], fill=red_fill, font=Font(color="C5221F", bold=True))
+
+    for rng in [f"D2:E{last_data_r}", f"H2:I{last_data_r}", f"L2:M{last_data_r}", f"P2:Q{last_data_r}"]:
+        ws.conditional_formatting.add(rng, green_rule)
+        ws.conditional_formatting.add(rng, red_rule)
+
+    ws.conditional_formatting.add(
+        f"T2:U{last_data_r}",
+        CellIsRule(operator="greaterThan", formula=["0"], fill=red_fill, font=Font(color="C5221F", bold=True))
+    )
+    ws.conditional_formatting.add(
+        f"T2:U{last_data_r}",
+        CellIsRule(operator="lessThan", formula=["0"], fill=green_fill, font=Font(color="137333", bold=True))
+    )
+
+    for col_idx in range(1, len(headers) + 1):
+        ws.column_dimensions[get_column_letter(col_idx)].width = 22 if col_idx == 1 else 14
+
+    output = io.BytesIO()
+    wb.save(output)
+    output.seek(0)
+    return output
+
+
+if uploaded_file is not None:
+    xls = pd.ExcelFile(uploaded_file)
+    sheet_choice = st.sidebar.selectbox("শিট নির্বাচন করুন (Select Sheet)", xls.sheet_names)
+    df = parse_report_excel(uploaded_file, sheet_choice)
+
+    if df is None or df.empty:
+        st.error("এই শিটে প্রত্যাশিত ফরম্যাটে ডেটা পাওয়া যায়নি। অনুগ্রহ করে সঠিক শিট বা ফাইল আপলোড করুন।")
+    else:
+        # KPI Cards
+        tot_mem_prev, tot_mem_curr = df["Mem_Prev"].sum(), df["Mem_Curr"].sum()
+        tot_sav_prev, tot_sav_curr = df["Sav_Prev"].sum(), df["Sav_Curr"].sum()
+        tot_loan_prev, tot_loan_curr = df["LoanOS_Prev"].sum(), df["LoanOS_Curr"].sum()
+        tot_bor_prev, tot_bor_curr = df["BorNo_Prev"].sum(), df["BorNo_Curr"].sum()
+        tot_due_prev, tot_due_curr = df["DueTot_Amt_Prev"].sum(), df["DueTot_Amt_Curr"].sum()
+        avg_otr = df["OTR_Curr"].mean()
+        avg_par = df["PAR_Curr"].mean()
+
+        c1, c2, c3, c4, c5, c6 = st.columns(6)
+        c1.metric("মোট সদস্য", f"{tot_mem_curr:,.0f}", f"{pct_rate(tot_mem_curr, tot_mem_prev):+.2f}%")
+        c2.metric("সঞ্চয় স্থিতি", f"{tot_sav_curr:,.0f}", f"{pct_rate(tot_sav_curr, tot_sav_prev):+.2f}%")
+        c3.metric("ঋণ স্থিতি", f"{tot_loan_curr:,.0f}", f"{pct_rate(tot_loan_curr, tot_loan_prev):+.2f}%")
+        c4.metric("সক্রিয় ঋণগ্রহীতা", f"{tot_bor_curr:,.0f}", f"{pct_rate(tot_bor_curr, tot_bor_prev):+.2f}%")
+        c5.metric("মোট বকেয়া", f"{tot_due_curr:,.0f}", f"{pct_rate(tot_due_curr, tot_due_prev):+.2f}%", delta_color="inverse")
+        c6.metric("গড় OTR / PAR", f"{avg_otr:.2f}%", f"PAR: {avg_par:.2f}%", delta_color="off")
+
+        st.markdown("---")
+
+        # Table 1: Core Portfolio
+        st.subheader("1. শাখাভিত্তিক মূল অগ্রগতি (সদস্য, সঞ্চয় ও ঋণ স্থিতি)")
+        t1 = pd.DataFrame({
+            "Branch": df["Branch"],
+            "Mem Prev": df["Mem_Prev"],
+            "Mem Curr": df["Mem_Curr"],
+            "Mem Change": df["Mem_Curr"] - df["Mem_Prev"],
+            "Mem Rate (%)": df.apply(lambda r: pct_rate(r["Mem_Curr"], r["Mem_Prev"]), axis=1),
+            "Sav Prev": df["Sav_Prev"],
+            "Sav Curr": df["Sav_Curr"],
+            "Sav Change": df["Sav_Curr"] - df["Sav_Prev"],
+            "Sav Rate (%)": df.apply(lambda r: pct_rate(r["Sav_Curr"], r["Sav_Prev"]), axis=1),
+            "Loan OS Prev": df["LoanOS_Prev"],
+            "Loan OS Curr": df["LoanOS_Curr"],
+            "Loan Change": df["LoanOS_Curr"] - df["LoanOS_Prev"],
+            "Loan Rate (%)": df.apply(lambda r: pct_rate(r["LoanOS_Curr"], r["LoanOS_Prev"]), axis=1),
+        })
+
+        styled_t1 = (
+            t1.style
+            .format({
+                "Mem Prev": "{:,.0f}", "Mem Curr": "{:,.0f}", "Mem Change": "{:+,.0f}", "Mem Rate (%)": "{:+.2f}%",
+                "Sav Prev": "{:,.0f}", "Sav Curr": "{:,.0f}", "Sav Change": "{:+,.0f}", "Sav Rate (%)": "{:+.2f}%",
+                "Loan OS Prev": "{:,.0f}", "Loan OS Curr": "{:,.0f}", "Loan Change": "{:+,.0f}", "Loan Rate (%)": "{:+.2f}%",
+            })
+            .map(lambda v: style_change(v, reverse=False), subset=["Mem Change", "Mem Rate (%)", "Sav Change", "Sav Rate (%)", "Loan Change", "Loan Rate (%)"])
         )
+        st.dataframe(styled_t1, use_container_width=True, hide_index=True)
 
-    with tab4:
-        st.subheader("শাখাভিত্তিক ডাটা (ডাটা ইনপুট থেকে সংগৃহীত)")
-        if not branches_df.empty:
-            branch_filter = st.multiselect(
-                "শাখা নির্বাচন",
-                sorted(branches_df["Branch"].dropna().unique()),
-                default=sorted(branches_df["Branch"].dropna().unique()),
-            )
-            month_filter = st.multiselect("মাস নির্বাচন", months, default=months)
-            filtered_b = branches_df[
-                branches_df["Branch"].isin(branch_filter) & branches_df["Month"].isin(month_filter)
-            ]
-            st.dataframe(filtered_b, use_container_width=True, hide_index=True)
-        else:
-            st.write("শাখাভিত্তিক রেকর্ড পাওয়া যায়নি।")
+        # Table 2: Borrowers, Due & Quality
+        st.subheader("2. ঋণগ্রহীতা, মোট বকেয়া ও পোর্টফোলিও মান (OTR / PAR)")
+        t2 = pd.DataFrame({
+            "Branch": df["Branch"],
+            "Bor Prev": df["BorNo_Prev"],
+            "Bor Curr": df["BorNo_Curr"],
+            "Bor Change": df["BorNo_Curr"] - df["BorNo_Prev"],
+            "Bor Rate (%)": df.apply(lambda r: pct_rate(r["BorNo_Curr"], r["BorNo_Prev"]), axis=1),
+            "Due Prev": df["DueTot_Amt_Prev"],
+            "Due Curr": df["DueTot_Amt_Curr"],
+            "Due Change": df["DueTot_Amt_Curr"] - df["DueTot_Amt_Prev"],
+            "Due Rate (%)": df.apply(lambda r: pct_rate(r["DueTot_Amt_Curr"], r["DueTot_Amt_Prev"]), axis=1),
+            "OTR Curr (%)": df["OTR_Curr"],
+            "PAR Curr (%)": df["PAR_Curr"],
+        })
 
+        styled_t2 = (
+            t2.style
+            .format({
+                "Bor Prev": "{:,.0f}", "Bor Curr": "{:,.0f}", "Bor Change": "{:+,.0f}", "Bor Rate (%)": "{:+.2f}%",
+                "Due Prev": "{:,.0f}", "Due Curr": "{:,.0f}", "Due Change": "{:+,.0f}", "Due Rate (%)": "{:+.2f}%",
+                "OTR Curr (%)": "{:.2f}%", "PAR Curr (%)": "{:.2f}%",
+            })
+            .map(lambda v: style_change(v, reverse=False), subset=["Bor Change", "Bor Rate (%)"])
+            .map(lambda v: style_change(v, reverse=True), subset=["Due Change", "Due Rate (%)"])
+        )
+        st.dataframe(styled_t2, use_container_width=True, hide_index=True)
 
-if __name__ == "__main__":
-    main()
+        # Download processed Excel
+        excel_bytes = build_excel_download(df)
+        st.download_button(
+            label="📥 ড্যাশবোর্ড Excel ফাইল হিসেবে ডাউনলোড করুন",
+            data=excel_bytes,
+            file_name="Generated_Monthly_Progress_Dashboard.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
+else:
+    st.info("👈 শুরু করতে বাম পাশের সাইডবার থেকে আপনার **Total Monthly Progress Report.xlsx** বা অন্য যেকোনো মাসের Excel ফাইল আপলোড করুন।")

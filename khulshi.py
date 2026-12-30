@@ -597,14 +597,6 @@ def build_summary_from_comp(summary_comp: pd.DataFrame, scope_title: str) -> str
     return "\n".join(lines)
 
 
-def _apply_preset_if_changed(preset_key: str, target_key: str):
-    picked = st.session_state.get(preset_key)
-    last_key = f"_last_{preset_key}"
-    if picked and picked != "Custom / টাইপ করুন" and st.session_state.get(last_key) != picked:
-        st.session_state[target_key] = picked
-    st.session_state[last_key] = picked
-
-
 def build_manual_summary_df(existing_branches=None, existing_staff=None, existing_periods=None) -> tuple[pd.DataFrame, str]:
     st.markdown("### ✍️ ম্যানুয়াল তথ্য টাইপ করুন (Prev বনাম Curr)")
 
@@ -612,33 +604,54 @@ def build_manual_summary_df(existing_branches=None, existing_staff=None, existin
     existing_staff = sorted({s for s in (existing_staff or []) if s and s != "Unknown"})
     existing_periods = sorted({p for p in (existing_periods or []) if p})
 
-    branch_presets = ["Custom / টাইপ করুন", "Khulshi"] + [b for b in existing_branches if b != "Khulshi"]
-    staff_presets = ["Custom / টাইপ করুন", "Md Monirul islam"] + [s for s in existing_staff if s != "Md Monirul islam"]
-    period_presets = ["Custom / টাইপ করুন", "Prev vs Curr", "FY 2026-27"] + [
+    branch_presets = ["Khulshi"] + [b for b in existing_branches if b != "Khulshi"]
+    staff_presets = ["Md Monirul islam"] + [s for s in existing_staff if s != "Md Monirul islam"]
+    period_presets = ["Prev vs Curr", "FY 2026-27"] + [
         p for p in existing_periods if p not in {"Prev vs Curr", "FY 2026-27"}
     ]
 
-    st.session_state.setdefault("manual_branch_input", "Khulshi")
-    st.session_state.setdefault("manual_staff_input", "Md Monirul islam")
-    st.session_state.setdefault("manual_period_input", "Prev vs Curr")
+    st.session_state.setdefault("manual_meta_ver", 0)
+    st.session_state.setdefault("manual_branch_val", "Khulshi")
+    st.session_state.setdefault("manual_staff_val", "Md Monirul islam")
+    st.session_state.setdefault("manual_period_val", "Prev vs Curr")
 
-    p1, p2, p3, p4 = st.columns([1.3, 1.3, 1.3, 0.7])
-    p1.selectbox("শাখা প্রিসেট", branch_presets, key="pick_branch_preset", on_change=_apply_preset_if_changed, args=("pick_branch_preset", "manual_branch_input"))
-    p2.selectbox("স্টাফ প্রিসেট", staff_presets, key="pick_staff_preset", on_change=_apply_preset_if_changed, args=("pick_staff_preset", "manual_staff_input"))
-    p3.selectbox("পিরিয়ড প্রিসেট", period_presets, key="pick_period_preset", on_change=_apply_preset_if_changed, args=("pick_period_preset", "manual_period_input"))
-    if p4.button("ডিফল্ট", key="reset_manual_meta"):
-        st.session_state["manual_branch_input"] = "Khulshi"
-        st.session_state["manual_staff_input"] = "Md Monirul islam"
-        st.session_state["manual_period_input"] = "Prev vs Curr"
-        st.session_state["pick_branch_preset"] = "Custom / টাইপ করুন"
-        st.session_state["pick_staff_preset"] = "Custom / টাইপ করুন"
-        st.session_state["pick_period_preset"] = "Custom / টাইপ করুন"
+    p1, p2, p3, p4 = st.columns([1.2, 1.2, 1.2, 0.8])
+    picked_branch = p1.selectbox("শাখা প্রিসেট", branch_presets, key="preset_branch_sel")
+    picked_staff = p2.selectbox("স্টাফ প্রিসেট", staff_presets, key="preset_staff_sel")
+    picked_period = p3.selectbox("পিরিয়ড প্রিসেট", period_presets, key="preset_period_sel")
+
+    if p4.button("প্রিসেট বসাও", key="apply_manual_presets"):
+        st.session_state["manual_branch_val"] = picked_branch
+        st.session_state["manual_staff_val"] = picked_staff
+        st.session_state["manual_period_val"] = picked_period
+        st.session_state["manual_meta_ver"] += 1
         st.rerun()
 
+    ver = st.session_state["manual_meta_ver"]
     m1, m2, m3 = st.columns(3)
-    manual_branch = (m1.text_input("শাখার নাম (Branch)", key="manual_branch_input") or "Unknown").strip()
-    manual_staff = (m2.text_input("Field Officer Name", key="manual_staff_input") or "Unknown").strip()
-    manual_period = (m3.text_input("পিরিয়ড / মাস", key="manual_period_input") or "Prev vs Curr").strip()
+    manual_branch = m1.text_input(
+        "শাখার নাম (Branch)",
+        value=st.session_state["manual_branch_val"],
+        key=f"manual_branch_input_{ver}",
+    )
+    manual_staff = m2.text_input(
+        "Field Officer Name",
+        value=st.session_state["manual_staff_val"],
+        key=f"manual_staff_input_{ver}",
+    )
+    manual_period = m3.text_input(
+        "পিরিয়ড / মাস",
+        value=st.session_state["manual_period_val"],
+        key=f"manual_period_input_{ver}",
+    )
+
+    st.session_state["manual_branch_val"] = manual_branch
+    st.session_state["manual_staff_val"] = manual_staff
+    st.session_state["manual_period_val"] = manual_period
+
+    clean_branch = (manual_branch or "Unknown").strip()
+    clean_staff = (manual_staff or "Unknown").strip()
+    clean_period = (manual_period or "Prev vs Curr").strip()
 
     h1, h2, h3 = st.columns([2.2, 1.5, 1.5])
     h1.markdown("**Metric**")
@@ -674,9 +687,9 @@ def build_manual_summary_df(existing_branches=None, existing_staff=None, existin
             prev_out = prev
 
         rows.append({
-            "Branch": manual_branch,
-            "Field Officer Name": manual_staff,
-            "Period": manual_period,
+            "Branch": clean_branch,
+            "Field Officer Name": clean_staff,
+            "Period": clean_period,
             "Metric": metric,
             "Prev": round(prev_out, 2) if pd.notna(prev_out) else np.nan,
             "Curr": round(curr, 2) if pd.notna(curr) else np.nan,
@@ -685,7 +698,7 @@ def build_manual_summary_df(existing_branches=None, existing_staff=None, existin
         })
 
     comp_df = pd.DataFrame(rows)
-    scope_title = f"{manual_branch} — {manual_staff} ({manual_period})"
+    scope_title = f"{clean_branch} — {clean_staff} ({clean_period})"
     return comp_df, scope_title
 
 

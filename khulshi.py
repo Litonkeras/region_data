@@ -69,101 +69,152 @@ NUMERIC_COLS = [
     "PAR_Prev", "PAR_Curr",
 ]
 
+REQUIRED_COLS = ["FO_Code", "FO_Name"] + NUMERIC_COLS
+
 
 def clean_num(val) -> float:
-    if val is None:
+    if val is None or (isinstance(val, float) and np.isnan(val)):
         return 0.0
-    s = re.sub(r"[^\d.\-]", "", str(val))
+    s = re.sub(r"[^\d.\-]", "", str(val).strip())
     try:
-        return float(s) if s not in ("", "-", ".") else 0.0
+        return float(s) if s not in ("", "-", ".", "-.") else 0.0
     except ValueError:
         return 0.0
+
+
+def cells_to_record(cells: list[str]) -> dict | None:
+    if len(cells) < 10 or not re.fullmatch(r"\d+", cells[0].strip()):
+        return None
+    # SDI Periodical Progress 29-column layout
+    if len(cells) >= 28:
+        return {
+            "FO_Code": cells[1],
+            "FO_Name": cells[2],
+            "Member_Prev": clean_num(cells[3]),
+            "Member_Curr": clean_num(cells[4]),
+            "Savings_Prev": clean_num(cells[7]),
+            "Savings_Curr": clean_num(cells[8]),
+            "Loan_Prev": clean_num(cells[9]),
+            "Loan_Curr": clean_num(cells[10]),
+            "Borrower_Prev": clean_num(cells[14]),
+            "Borrower_Curr": clean_num(cells[15]),
+            "OTR_Prev": 100.0,
+            "OTR_Curr": clean_num(cells[27]),
+            "PAR_Prev": 0.0,
+            "PAR_Curr": clean_num(cells[28]) if len(cells) > 28 else 0.0,
+        }
+    return None
+
+
+def parse_html_xls(raw: bytes) -> tuple[pd.DataFrame, str | None]:
+    text = raw.decode("utf-8", errors="replace")
+    doc = lh.fromstring(text)
+
+    detected_branch = None
+    full_text = " ".join(doc.xpath("//text()"))
+    m = re.search(r"Branch Name\s*&\s*Code\s*:?\s*([^\n\r]+?)(?=\s+Branch Address|\s+Reporting Date|$)", full_text, re.I)
+    if m:
+        detected_branch = re.sub(r"\s+", " ", m.group(1)).strip()
+
+    records = []
+    for tr in doc.xpath("//table//tr"):
+        cells = [re.sub(r"\s+", " ", td.text_content()).strip() for td in tr.xpath("./th|./td")]
+        rec = cells_to_record(cells)
+        if rec:
+            records.append(rec)
+
+    return pd.DataFrame(records), detected_branch
+
+
+def map_dataframe_columns(df: pd.DataFrame) -> pd.DataFrame:
+    col_map = {c.strip().lower(): c for c in df.columns if isinstance(c, str)}
+
+    def pick(candidates, default=0.0, is_str=False):
+        for cand in candidates:
+            if cand.lower() in col_map:
+                return df[col_map[cand.lower()]]
+        return pd.Series(["" if is_str else default] * len(df))
+
+    fo_code = pick(["fo_code", "field officer code", "code", "ফিল্ড অফিসার কোড"], "", True)
+    fo_name = pick(["fo_name", "field officer name", "staff", "name", "নাম"], "Unknown", True)
+
+    out = pd.DataFrame({
+        "FO_Code": fo_code.astype(str),
+        "FO_Name": fo_name.astype(str),
+        "Member_Prev": pick(["member_prev", "member prev", "prev member", "সদস্য পূর্ব"]).map(clean_num),
+        "Member_Curr": pick(["member_curr", "member curr", "curr member", "member balance", "সদস্য বর্তমান"]).map(clean_num),
+        "Borrower_Prev": pick(["borrower_prev", "borrower prev", "prev borrower", "ঋণী পূর্ব"]).map(clean_num),
+        "Borrower_Curr": pick(["borrower_curr", "borrower curr", "curr borrower", "borrower no", "ঋণী বর্তমান"]).map(clean_num),
+        "Savings_Prev": pick(["savings_prev", "savings prev", "savings balance", "সঞ্চয় পূর্ব"]).map(clean_num),
+        "Savings_Curr": pick(["savings_curr", "savings curr", "সঞ্চয় বর্তমান"]).map(clean_num),
+        "Loan_Prev": pick(["loan_prev", "loan prev", "loan outstanding", "ঋণস্থিতি পূর্ব"]).map(clean_num),
+        "Loan_Curr": pick(["loan_curr", "loan curr", "ঋণস্থিতি বর্তমান"]).map(clean_num),
+        "OTR_Prev": 100.0,
+        "OTR_Curr": pick(["otr_curr", "otr", "curr otr", "ওটিআর"]).map(clean_num),
+        "PAR_Prev": 0.0,
+        "PAR_Curr": pick(["par_curr", "par", "curr par", "পার"]).map(clean_num),
+    })
+    return out
 
 
 def parse_uploaded_file(uploaded_file) -> tuple[pd.DataFrame, str | None]:
     name = uploaded_file.name.lower()
     raw = uploaded_file.getvalue()
-    detected_branch = None
+    stripped = raw.lstrip(b"\xef\xbb\xbf \t\r\n")
 
-    # 1) HTML-disguised .xls (SDI export format)
-    if name.endswith(".xls") and raw.lstrip().startswith(b"<"):
-        doc = lh.fromstring(raw.decode("utf-8", errors="replace"))
-        header_txt = " ".join(doc.xpath('//div[contains(@class,"report-header")]//text()'))
-        m = re.search(r"Branch Name\s*&\s*Code\s*:?\s*([^\n\r]+)", header_txt, re.I)
-        if m:
-            detected_branch = re.sub(r"\s+", " ", m.group(1)).strip()
+    # 1) HTML-disguised .xls / .html
+    if name.endswith((".html", ".htm")) or (name.endswith(".xls") and stripped.startswith(b"<")):
+        df, branch = parse_html_xls(raw)
+        if not df.empty:
+            return df, branch
+        raise ValueError("HTML/XLS ফাইলে ফিল্ড অফিসারের সারি পাওয়া যায়নি।")
 
-        records = []
-        for t in doc.xpath("//table"):
-            for tr in t.xpath(".//tr"):
-                cells = [re.sub(r"\s+", " ", td.text_content()).strip() for td in tr.xpath("./th|./td")]
-                if len(cells) >= 28 and cells[0].isdigit():
-                    records.append({
-                        "FO_Code": cells[1],
-                        "FO_Name": cells[2],
-                        "Member_Prev": clean_num(cells[3]),
-                        "Member_Curr": clean_num(cells[4]),
-                        "Borrower_Prev": clean_num(cells[14]),
-                        "Borrower_Curr": clean_num(cells[15]),
-                        "Savings_Prev": clean_num(cells[7]),
-                        "Savings_Curr": clean_num(cells[8]),
-                        "Loan_Prev": clean_num(cells[9]),
-                        "Loan_Curr": clean_num(cells[10]),
-                        "OTR_Prev": 100.0,
-                        "OTR_Curr": clean_num(cells[27]),
-                        "PAR_Prev": 0.0,
-                        "PAR_Curr": clean_num(cells[28]) if len(cells) > 28 else 0.0,
-                    })
-        if records:
-            return pd.DataFrame(records), detected_branch
-
-    # 2) CSV / Excel / PDF
+    # 2) CSV
     if name.endswith(".csv"):
         df = pd.read_csv(io.BytesIO(raw))
-    elif name.endswith((".xlsx", ".xls")):
-        engine = "openpyxl" if name.endswith(".xlsx") else "xlrd"
-        df = pd.read_excel(io.BytesIO(raw), engine=engine)
-    elif name.endswith(".pdf"):
-        import pdfplumber
-        rows_txt = []
-        with pdfplumber.open(io.BytesIO(raw)) as pdf:
-            for p in pdf.pages:
-                for tbl in p.extract_tables() or []:
-                    for r in tbl:
-                        cleaned = [c.strip() if c else "" for c in r]
-                        if cleaned and cleaned[0].isdigit():
-                            rows_txt.append(cleaned)
-        if not rows_txt:
-            raise ValueError("PDF থেকে টেবিল পাওয়া যায়নি।")
-        df = pd.DataFrame(rows_txt)
-    else:
-        raise ValueError("অসমর্থিত ফাইল ফরম্যাট।")
+        return map_dataframe_columns(df), None
 
-    out_rows = []
-    for _, r in df.iterrows():
-        out_rows.append({
-            "FO_Code": str(r.get("FO_Code", r.get("Field officer Code", ""))),
-            "FO_Name": str(r.get("FO_Name", r.get("Field officer Name", "Unknown"))),
-            "Member_Prev": clean_num(r.get("Member_Prev", 0)),
-            "Member_Curr": clean_num(r.get("Member_Curr", 0)),
-            "Borrower_Prev": clean_num(r.get("Borrower_Prev", 0)),
-            "Borrower_Curr": clean_num(r.get("Borrower_Curr", 0)),
-            "Savings_Prev": clean_num(r.get("Savings_Prev", 0)),
-            "Savings_Curr": clean_num(r.get("Savings_Curr", 0)),
-            "Loan_Prev": clean_num(r.get("Loan_Prev", 0)),
-            "Loan_Curr": clean_num(r.get("Loan_Curr", 0)),
-            "OTR_Prev": 100.0,
-            "OTR_Curr": clean_num(r.get("OTR_Curr", 0)),
-            "PAR_Prev": 0.0,
-            "PAR_Curr": clean_num(r.get("PAR_Curr", 0)),
-        })
-    return (pd.DataFrame(out_rows) if out_rows else pd.DataFrame(DEFAULT_ROWS)), detected_branch
+    # 3) Real Excel (.xlsx / .xls)
+    if name.endswith((".xlsx", ".xls")):
+        engine = "openpyxl" if name.endswith(".xlsx") else "xlrd"
+        xls = pd.ExcelFile(io.BytesIO(raw), engine=engine)
+        for sheet in xls.sheet_names:
+            df = pd.read_excel(xls, sheet_name=sheet)
+            mapped = map_dataframe_columns(df)
+            if (mapped[["Member_Curr", "Savings_Curr", "Loan_Curr"]].sum().sum() > 0) or ("fo_name" in [c.lower() for c in df.columns]):
+                return mapped, None
+        raise ValueError("Excel শিটে মানানসই ডেটা কলাম পাওয়া যায়নি।")
+
+    # 4) PDF
+    if name.endswith(".pdf"):
+        import pdfplumber
+        records = []
+        with pdfplumber.open(io.BytesIO(raw)) as pdf:
+            for page in pdf.pages:
+                for tbl in page.extract_tables() or []:
+                    for row in tbl:
+                        cells = [re.sub(r"\s+", " ", c).strip() if c else "" for c in row]
+                        rec = cells_to_record(cells)
+                        if rec:
+                            records.append(rec)
+        if records:
+            return pd.DataFrame(records), None
+        raise ValueError("PDF টেবিল থেকে ফিল্ড অফিসারের সারি পড়া যায়নি।")
+
+    raise ValueError("অসমর্থিত ফাইল ফরম্যাট।")
 
 
 def normalize_editor_df(df: pd.DataFrame) -> pd.DataFrame:
-    d = df.copy()
-    d["FO_Code"] = d["FO_Code"].astype(str)
-    d["FO_Name"] = d["FO_Name"].astype(str)
+    if df is None or df.empty:
+        d = pd.DataFrame(DEFAULT_ROWS)
+    else:
+        d = df.copy()
+    for col in REQUIRED_COLS:
+        if col not in d.columns:
+            d[col] = 100.0 if col == "OTR_Prev" else (0.0 if col in NUMERIC_COLS else "")
+    d = d[REQUIRED_COLS].copy()
+    d["FO_Code"] = d["FO_Code"].fillna("").astype(str)
+    d["FO_Name"] = d["FO_Name"].fillna("Unknown").astype(str)
     for col in NUMERIC_COLS:
         d[col] = pd.to_numeric(d[col], errors="coerce").fillna(0.0).astype(float)
     d["OTR_Prev"] = 100.0
@@ -277,6 +328,10 @@ if "selected_branch" not in st.session_state:
     st.session_state.selected_branch = BRANCH_OPTIONS[0]
 if "staff_list" not in st.session_state:
     st.session_state.staff_list = list(DEFAULT_STAFF_OPTIONS)
+if "last_uploaded_id" not in st.session_state:
+    st.session_state.last_uploaded_id = None
+if "upload_status" not in st.session_state:
+    st.session_state.upload_status = None
 
 # --- Header & Branch Selector ---
 st.title("📊 Periodical Progress ড্যাশবোর্ড")
@@ -299,27 +354,35 @@ with top_r:
         st.session_state.selected_branch = nb
         st.rerun()
 
-# --- File Upload ---
+# --- File Upload (Auto-load on new file_id) ---
 uploaded = st.file_uploader(
     "ফাইল আপলোড করুন (.xls / HTML-xls / .xlsx / .csv / .pdf)",
-    type=["xls", "xlsx", "csv", "pdf"],
+    type=["xls", "xlsx", "csv", "pdf", "html", "htm"],
 )
-if uploaded is not None and st.button("আপলোড করা ফাইল লোড করুন"):
-    try:
-        parsed_df, det_branch = parse_uploaded_file(uploaded)
-        st.session_state.editor_df = normalize_editor_df(parsed_df)
-        for name_val in st.session_state.editor_df["FO_Name"].unique():
-            if name_val and name_val not in st.session_state.staff_list:
-                st.session_state.staff_list.append(name_val)
-        if det_branch:
-            if det_branch not in st.session_state.branch_list:
-                st.session_state.branch_list.append(det_branch)
-            st.session_state.selected_branch = det_branch
-        st.session_state.data_version += 1
-        st.success("ফাইল লোড হয়েছে।")
-        st.rerun()
-    except Exception as e:
-        st.error(f"ফাইল পড়তে সমস্যা হয়েছে: {e}")
+if uploaded is not None:
+    file_id = getattr(uploaded, "file_id", f"{uploaded.name}:{uploaded.size}")
+    reload_clicked = st.button("ফাইল পুনরায় লোড করুন")
+    if file_id != st.session_state.last_uploaded_id or reload_clicked:
+        try:
+            parsed_df, det_branch = parse_uploaded_file(uploaded)
+            st.session_state.editor_df = normalize_editor_df(parsed_df)
+            for name_val in st.session_state.editor_df["FO_Name"].unique():
+                if name_val and name_val not in st.session_state.staff_list:
+                    st.session_state.staff_list.append(name_val)
+            if det_branch:
+                if det_branch not in st.session_state.branch_list:
+                    st.session_state.branch_list.append(det_branch)
+                st.session_state.selected_branch = det_branch
+            st.session_state.last_uploaded_id = file_id
+            st.session_state.data_version += 1
+            st.session_state.upload_status = ("success", f"`{uploaded.name}` থেকে {len(st.session_state.editor_df)}টি সারি লোড হয়েছে।")
+            st.rerun()
+        except Exception as e:
+            st.session_state.upload_status = ("error", f"ফাইল পড়তে সমস্যা হয়েছে: {e}")
+
+if st.session_state.upload_status:
+    kind, msg = st.session_state.upload_status
+    (st.success if kind == "success" else st.error)(msg)
 
 # --- Staff Dropdown Management ---
 with st.expander("স্টাফ/FO ড্রপডাউন লিস্টে নতুন নাম যুক্ত করুন"):

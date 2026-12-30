@@ -28,72 +28,129 @@ st.title("📊 SDI শাখা ও স্টাফভিত্তিক পূ�
 
 
 # ---------------------------------------------------------------------------
-# Stdlib HTML Table Parser (No lxml required)
+# Grid-Aware HTML Table Parser (No lxml required, supports colspan/rowspan)
 # ---------------------------------------------------------------------------
-class _HTMLTableParser(HTMLParser):
+class _GridHTMLTableParser(HTMLParser):
     def __init__(self):
         super().__init__()
         self.tables: list[list[list[str]]] = []
+        self.header_texts: list[str] = []
+
+        self._in_header_div = False
         self._in_table = False
         self._in_row = False
         self._in_cell = False
-        self._cur_table: list[list[str]] = []
-        self._cur_row: list[str] = []
-        self._cur_cell: list[str] = []
-        self._header_texts: list[str] = []
-        self._in_header_div = False
+
+        self._grid: list[list[str]] = []
+        self._span_carry: dict[tuple[int, int], str] = {}
+        self._row_idx = 0
+        self._cell_buf: list[str] = []
+        self._cell_colspan = 1
+        self._cell_rowspan = 1
+
+    def _place_cell(self, row_idx: int, text: str, colspan: int, rowspan: int):
+        while len(self._grid) <= row_idx:
+            self._grid.append([])
+
+        row = self._grid[row_idx]
+        col_idx = 0
+
+        def ensure_col(r_idx: int, c_idx: int):
+            while len(self._grid) <= r_idx:
+                self._grid.append([])
+            while len(self._grid[r_idx]) <= c_idx:
+                self._grid[r_idx].append("")
+
+        while True:
+            ensure_col(row_idx, col_idx)
+            if (row_idx, col_idx) in self._span_carry:
+                row[col_idx] = self._span_carry.pop((row_idx, col_idx))
+                col_idx += 1
+            elif row[col_idx] != "":
+                col_idx += 1
+            else:
+                break
+
+        for dc in range(colspan):
+            for dr in range(rowspan):
+                target_r = row_idx + dr
+                target_c = col_idx + dc
+                ensure_col(target_r, target_c)
+                if dr == 0:
+                    self._grid[target_r][target_c] = text
+                else:
+                    self._span_carry[(target_r, target_c)] = text
 
     def handle_starttag(self, tag, attrs):
         t = tag.lower()
-        attrs_dict = dict(attrs)
-        if t == "div" and "report-header" in str(attrs_dict.get("class", "")):
+        attr_map = {str(k).lower(): v for k, v in attrs}
+        cls = str(attr_map.get("class", ""))
+
+        if t == "div" and "report-header" in cls:
             self._in_header_div = True
+
         if t == "table":
             self._in_table = True
-            self._cur_table = []
+            self._grid = []
+            self._span_carry = {}
+            self._row_idx = 0
         elif self._in_table and t == "tr":
             self._in_row = True
-            self._cur_row = []
         elif self._in_row and t in ("td", "th"):
             self._in_cell = True
-            self._cur_cell = []
+            self._cell_buf = []
+            try:
+                self._cell_colspan = max(1, int(str(attr_map.get("colspan", "1")).strip()))
+            except ValueError:
+                self._cell_colspan = 1
+            try:
+                self._cell_rowspan = max(1, int(str(attr_map.get("rowspan", "1")).strip()))
+            except ValueError:
+                self._cell_rowspan = 1
 
     def handle_endtag(self, tag):
         t = tag.lower()
         if t == "div" and self._in_header_div:
             self._in_header_div = False
-        if self._in_cell and t in ("td", "th"):
-            txt = re.sub(r"\s+", " ", "".join(self._cur_cell)).strip()
-            self._cur_row.append(txt)
+        elif self._in_cell and t in ("td", "th"):
+            txt = re.sub(r"\s+", " ", "".join(self._cell_buf)).strip()
+            self._place_cell(self._row_idx, txt, self._cell_colspan, self._cell_rowspan)
             self._in_cell = False
         elif self._in_row and t == "tr":
-            if any(c != "" for c in self._cur_row):
-                self._cur_table.append(self._cur_row)
+            # Flush any remaining carried rowspans on this row
+            pending = [k for k in self._span_carry if k[0] == self._row_idx]
+            for r_i, c_i in sorted(pending):
+                val = self._span_carry.pop((r_i, c_i))
+                while len(self._grid[r_i]) <= c_i:
+                    self._grid[r_i].append("")
+                if self._grid[r_i][c_i] == "":
+                    self._grid[r_i][c_i] = val
+            self._row_idx += 1
             self._in_row = False
         elif self._in_table and t == "table":
-            if self._cur_table:
-                self.tables.append(self._cur_table)
+            cleaned = [r for r in self._grid if any(c.strip() for c in r)]
+            if cleaned:
+                max_cols = max(len(r) for r in cleaned)
+                padded = [r + [""] * (max_cols - len(r)) for r in cleaned]
+                self.tables.append(padded)
             self._in_table = False
-            self._cur_table = []
+            self._grid = []
+            self._span_carry = {}
 
     def handle_data(self, data):
         if self._in_cell:
-            self._cur_cell.append(data)
+            self._cell_buf.append(data)
         elif self._in_header_div:
-            s = data.strip()
+            s = re.sub(r"\s+", " ", data).strip()
             if s:
-                self._header_texts.append(s)
+                self.header_texts.append(s)
 
 
 def _parse_html_tables_stdlib(html_text: str) -> tuple[list[pd.DataFrame], str]:
-    parser = _HTMLTableParser()
+    parser = _GridHTMLTableParser()
     parser.feed(html_text)
-    dfs: list[pd.DataFrame] = []
-    for tbl in parser.tables:
-        max_len = max(len(r) for r in tbl)
-        padded = [r + [""] * (max_len - len(r)) for r in tbl]
-        dfs.append(pd.DataFrame(padded))
-    header_info = " | ".join(parser._header_texts[:8])
+    dfs = [pd.DataFrame(tbl) for tbl in parser.tables if tbl]
+    header_info = " | ".join(dict.fromkeys(parser.header_texts))[:300]
     return dfs, header_info
 
 
@@ -206,6 +263,15 @@ def _detect_due_total_cols(df: pd.DataFrame) -> tuple[int, int]:
     return due_prev_col, due_curr_col
 
 
+def _extract_branch_from_header(header_info: str, fallback: str) -> str:
+    m = re.search(r"Branch(?:\s*Name\s*&?\s*Code)?\s*:\s*([^|]+)", header_info, flags=re.I)
+    if m:
+        val = m.group(1).strip()
+        if val:
+            return f"{fallback} — {val}"
+    return fallback
+
+
 # ---------------------------------------------------------------------------
 # Universal Tabular / XLS / HTML Reader
 # ---------------------------------------------------------------------------
@@ -235,7 +301,7 @@ def _read_any_tabular_sheets(file_bytes: bytes, file_name: str) -> tuple[list[tu
         except Exception as exc:
             notes.append(f"xlrd error: {exc}")
 
-    # 3. HTML / XML disguised as .xls (stdlib parser, no lxml needed)
+    # Decode once for HTML / XML / CSV checks
     decoded_variants = []
     for enc in ("utf-8-sig", "utf-16", "utf-16le", "utf-16be", "cp1252", "latin1"):
         try:
@@ -245,17 +311,21 @@ def _read_any_tabular_sheets(file_bytes: bytes, file_name: str) -> tuple[list[tu
         except Exception:
             continue
 
+    # 3. HTML / Scroll-report disguised as .xls (stdlib parser, no lxml needed)
     for enc, txt in decoded_variants:
         low_txt = txt[:4000].lower()
         if any(tok in low_txt for tok in ("<html", "<table", "<!doctype", "scroll-report", "<tr", "<td")):
             dfs, hdr_info = _parse_html_tables_stdlib(txt)
             if dfs:
+                branch_label = _extract_branch_from_header(hdr_info, base_name)
                 if hdr_info:
-                    notes.append(f"HTML Header: {hdr_info}")
+                    notes.append(f"HTML({enc}): {hdr_info}")
                 for idx, tb in enumerate(dfs):
                     if not tb.empty:
-                        sheets.append((f"{base_name} [HTML#{idx+1}]", tb))
+                        sheets.append((f"{branch_label} [HTML#{idx + 1}]", tb))
                 return sheets, notes
+            notes.append(f"HTML({enc}) detected but 0 tables extracted")
+            break
 
     # 4. CSV / TSV explicit
     if name_lower.endswith(".csv"):
@@ -269,9 +339,11 @@ def _read_any_tabular_sheets(file_bytes: bytes, file_name: str) -> tuple[list[tu
         except Exception as exc:
             notes.append(f"tsv error: {exc}")
 
-    # 5. Delimited text fallback
+    # 5. Delimited text fallback (only if not HTML-like)
     for enc, txt in decoded_variants:
         sample = txt[:4096]
+        if "<" in sample and ">" in sample:
+            continue
         if any(sep in sample for sep in ("\t", ",", ";", "|")):
             try:
                 tb = pd.read_csv(io.StringIO(txt), sep=None, engine="python", header=None, on_bad_lines="skip")
@@ -495,7 +567,11 @@ def enrich_metrics(df: pd.DataFrame) -> pd.DataFrame:
     df["Field Officer Name"] = df["Field Officer Name"].map(
         lambda x: "Unknown" if _is_missing_scalar(x) or pd.isna(x) else str(x).strip()
     )
-    for c in ["Member_Prev", "Member_Curr", "Savings_Prev", "Savings_Curr", "Loan_Prev", "Loan_Curr", "Due_Prev_Total", "Total_Due_Curr", "OTR_Curr", "PAR_Curr"]:
+    for c in [
+        "Member_Prev", "Member_Curr", "Savings_Prev", "Savings_Curr",
+        "Loan_Prev", "Loan_Curr", "Due_Prev_Total", "Total_Due_Curr",
+        "OTR_Curr", "PAR_Curr",
+    ]:
         df[c] = pd.to_numeric(df[c], errors="coerce")
 
     df["Member_Diff"] = df["Member_Curr"] - df["Member_Prev"]

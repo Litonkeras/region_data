@@ -952,3 +952,7 @@ with ex_col2:
 
 with st.expander("পরিবর্তনের অডিট লগ দেখুন"):
     st.dataframe(audit_df, use_container_width=True, hide_index=True)
+    if st.session_state.edit_audit_log:
+        if st.button("অডিট লগ মুছুন", key="clear_audit_log_btn"):
+            st.session_state.edit_audit_log = []
+            st.rerun()

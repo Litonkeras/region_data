@@ -504,50 +504,129 @@ def _fallback_numeric_rows(raw_df: pd.DataFrame, branch_label: str) -> pd.DataFr
     return pd.DataFrame(rows)
 
 
+def _parse_pdf_tables_fallback(pdf_pages, branch_name: str, period: str) -> list[dict]:
+    rows = []
+    for page in pdf_pages:
+        tables = page.extract_tables() or []
+        for tb in tables:
+            for r in tb:
+                cells = [re.sub(r"\s+", " ", str(c or "")).strip() for c in r]
+                non_empty = [c for c in cells if c]
+                if len(non_empty) < 3:
+                    continue
+                head_low = " ".join(non_empty[:2]).lower()
+                if head_low.startswith(("total", "changes", "sl", "branch", "periodical", "code")):
+                    continue
+
+                name = next(
+                    (c for c in non_empty if re.search(r"[A-Za-z\u0980-\u09FF]{2,}", c) and not re.fullmatch(r"[\d\W]+", c)),
+                    "",
+                )
+                if not name:
+                    continue
+
+                nums = [n for n in (to_num(c) for c in non_empty) if not np.isnan(n)]
+                if len(nums) < 2:
+                    continue
+
+                rows.append({
+                    "Branch": str(branch_name),
+                    "Period": period,
+                    "Field Officer Name": name,
+                    "Member_Prev": nums[0],
+                    "Member_Curr": nums[1],
+                    "Savings_Prev": nums[2] if len(nums) > 2 else np.nan,
+                    "Savings_Curr": nums[3] if len(nums) > 3 else np.nan,
+                    "Loan_Prev": nums[4] if len(nums) > 4 else np.nan,
+                    "Loan_Curr": nums[5] if len(nums) > 5 else np.nan,
+                    "Due_Prev_Total": np.nan,
+                    "Total_Due_Curr": nums[-3] if len(nums) >= 3 else np.nan,
+                    "OTR_Curr": nums[-2] if len(nums) >= 2 else np.nan,
+                    "PAR_Curr": nums[-1] if len(nums) >= 1 else np.nan,
+                })
+    return rows
+
+
 @st.cache_data(show_spinner=False)
 def parse_sdi_pdf_cached(file_bytes: bytes, file_name: str) -> tuple[pd.DataFrame, str]:
     with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
-        text = "\n".join(p.extract_text() or "" for p in pdf.pages)
-    if not text.strip():
-        return pd.DataFrame(), "PDF-এ কোনো টেক্সট পাওয়া যায়নি (সম্ভবত স্ক্যান/ইমেজ PDF)।"
+        pages = pdf.pages
+        text = "\n".join(p.extract_text(layout=True) or p.extract_text() or "" for p in pages)
+        if not text.strip():
+            return pd.DataFrame(), "PDF-এ কোনো টেক্সট পাওয়া যায়নি (সম্ভবত স্ক্যান/ইমেজ PDF)।"
 
-    m_branch = re.search(r"Branch Name & Code\s*:\s*(.+)", text)
-    branch_name = m_branch.group(1).strip() if m_branch else file_name.rsplit(".", 1)[0]
-    m_period = re.search(r"(\d{2}-\d{2}-\d{4}\s*(?:To|Το|to)\s*\d{2}-\d{2}-\d{4})", text)
-    period = m_period.group(1).strip() if m_period else "Current Period"
+        m_branch = re.search(r"Branch\s*(?:Name\s*&?\s*Code)?\s*[:\-]\s*(.+)", text, flags=re.I)
+        branch_name = m_branch.group(1).splitlines()[0].strip() if m_branch else file_name.rsplit(".", 1)[0]
+        m_period = re.search(
+            r"(\d{1,2}[-/]\d{1,2}[-/]\d{2,4}\s*(?:To|Το|to|-)\s*\d{1,2}[-/]\d{1,2}[-/]\d{2,4})",
+            text,
+        )
+        period = m_period.group(1).strip() if m_period else "Current Period"
 
-    lines = [re.sub(r"\s+", " ", ln).strip() for ln in text.splitlines() if ln.strip()]
-    fo_rows = []
-    fo_pattern = re.compile(r"^(?:\d+\s+)?(\d{3,6})\s+(.+?)\s+(\d+)\s+(\d+)\s+(-?\d[\d,\.\s-]*)$")
-    for ln in lines:
-        low = ln.lower()
-        if low.startswith(("total", "changes", "sl. no", "periodical", "branch name")):
-            continue
-        m = fo_pattern.match(ln)
-        if not m:
-            continue
-        _, name, mem_curr, mem_prev, rest = m.groups()
-        clean_name = re.sub(r"\s+", " ", name).strip(" -|")
-        if not clean_name or re.fullmatch(r"[\d\W]+", clean_name):
-            continue
-        nums = [n for n in (to_num(x) for x in re.findall(r"-?\d[\d,]*\.\d{2}|-?\d+", rest)) if not np.isnan(n)]
-        total_due_curr, otr, par = extract_due_otr_par_smart(ln, nums)
-        fo_rows.append({
-            "Branch": str(branch_name),
-            "Period": period,
-            "Field Officer Name": clean_name,
-            "Member_Prev": float(mem_prev),
-            "Member_Curr": float(mem_curr),
-            "Savings_Prev": nums[2] if len(nums) > 2 else np.nan,
-            "Savings_Curr": nums[3] if len(nums) > 3 else np.nan,
-            "Loan_Prev": nums[4] if len(nums) > 4 else np.nan,
-            "Loan_Curr": nums[5] if len(nums) > 5 else np.nan,
-            "Due_Prev_Total": np.nan,
-            "Total_Due_Curr": total_due_curr,
-            "OTR_Curr": otr,
-            "PAR_Curr": par,
-        })
-    return pd.DataFrame(fo_rows), text
+        lines = [re.sub(r"\s+", " ", ln).strip() for ln in text.splitlines() if ln.strip()]
+        fo_rows = []
+
+        fo_pattern = re.compile(
+            r"^(?:\d+\s+)?(?:[A-Za-z0-9_-]{2,8}\s+)?([A-Za-z\u0980-\u09FF][A-Za-z\u0980-\u09FF .'-]{1,60}?)\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s+(-?\d[\d,\.\s-]*)$"
+        )
+        for ln in lines:
+            low = ln.lower()
+            if low.startswith(("total", "changes", "sl.", "periodical", "branch name", "page ")):
+                continue
+            m = fo_pattern.match(ln)
+            if not m:
+                continue
+            name, mem_1, mem_2, rest = m.groups()
+            clean_name = re.sub(r"\s+", " ", name).strip(" -|")
+            if not clean_name or re.fullmatch(r"[\d\W]+", clean_name):
+                continue
+            nums = [n for n in (to_num(x) for x in re.findall(r"-?\d[\d,]*\.\d{2}|-?\d+", rest)) if not np.isnan(n)]
+            total_due_curr, otr, par = extract_due_otr_par_smart(ln, nums)
+            fo_rows.append({
+                "Branch": str(branch_name),
+                "Period": period,
+                "Field Officer Name": clean_name,
+                "Member_Prev": float(mem_2),
+                "Member_Curr": float(mem_1),
+                "Savings_Prev": nums[0] if len(nums) > 0 else np.nan,
+                "Savings_Curr": nums[1] if len(nums) > 1 else np.nan,
+                "Loan_Prev": nums[2] if len(nums) > 2 else np.nan,
+                "Loan_Curr": nums[3] if len(nums) > 3 else np.nan,
+                "Due_Prev_Total": np.nan,
+                "Total_Due_Curr": total_due_curr,
+                "OTR_Curr": otr,
+                "PAR_Curr": par,
+            })
+
+        if not fo_rows:
+            fo_rows = _parse_pdf_tables_fallback(pages, branch_name, period)
+
+        if not fo_rows:
+            for ln in lines:
+                low = ln.lower()
+                if low.startswith(("total", "changes", "branch", "periodical", "sl.")):
+                    continue
+                nums = [n for n in (to_num(x) for x in re.findall(r"-?\d[\d,]*\.\d{2}|-?\d+", ln)) if not np.isnan(n)]
+                name_match = re.search(r"([A-Za-z\u0980-\u09FF]{2,}(?:\s+[A-Za-z\u0980-\u09FF.]+){0,4})", ln)
+                if len(nums) >= 3 and name_match:
+                    fo_rows.append({
+                        "Branch": str(branch_name),
+                        "Period": period,
+                        "Field Officer Name": name_match.group(1).strip(),
+                        "Member_Prev": nums[0],
+                        "Member_Curr": nums[1],
+                        "Savings_Prev": nums[2] if len(nums) > 2 else np.nan,
+                        "Savings_Curr": nums[3] if len(nums) > 3 else np.nan,
+                        "Loan_Prev": nums[4] if len(nums) > 4 else np.nan,
+                        "Loan_Curr": nums[5] if len(nums) > 5 else np.nan,
+                        "Due_Prev_Total": np.nan,
+                        "Total_Due_Curr": nums[-3],
+                        "OTR_Curr": nums[-2],
+                        "PAR_Curr": nums[-1],
+                    })
+
+    debug_info = f"Pages={len(pages)} | ExtractedRows={len(fo_rows)}\n" + text[:1500]
+    return pd.DataFrame(fo_rows), debug_info
 
 
 @st.cache_data(show_spinner=False)
@@ -586,7 +665,7 @@ def _extract_uploaded_frames(file_bytes: bytes, file_name: str) -> list[tuple[pd
                 if member.endswith("/"):
                     continue
                 m_bytes = zf.read(member)
-                if member.lower().endswith(".pdf"):
+                if member.lower().endswith(".pdf") or m_bytes.startswith(b"%PDF-"):
                     df_fo, prev = parse_sdi_pdf_cached(m_bytes, member)
                 else:
                     df_fo, prev = parse_tabular_cached(m_bytes, member)

@@ -33,7 +33,7 @@ def make_empty_df(rows: int = 3) -> pd.DataFrame:
     for _ in range(rows):
         row = {"FO_Code": "", "FO_Name": ""}
         for col in NUMERIC_COLS:
-            row[col] = 0.00
+            row[col] = np.nan
         data.append(row)
     return enforce_dtypes(pd.DataFrame(data, columns=REQUIRED_COLS))
 
@@ -44,23 +44,26 @@ def enforce_dtypes(df: pd.DataFrame) -> pd.DataFrame:
     d = df.copy()
     for col in REQUIRED_COLS:
         if col not in d.columns:
-            d[col] = "" if col in ("FO_Code", "FO_Name") else 0.00
+            d[col] = "" if col in ("FO_Code", "FO_Name") else np.nan
     d = d[REQUIRED_COLS].reset_index(drop=True)
     d["FO_Code"] = d["FO_Code"].fillna("").astype(str)
     d["FO_Name"] = d["FO_Name"].fillna("").astype(str)
     for col in NUMERIC_COLS:
-        d[col] = pd.to_numeric(d[col], errors="coerce").fillna(0.00).round(2).astype("float64")
+        d[col] = pd.to_numeric(d[col], errors="coerce").astype("float64")
     return d
 
 
-def clean_num(val) -> float:
+def clean_num(val):
     if val is None or (isinstance(val, float) and np.isnan(val)):
-        return 0.00
-    s = re.sub(r"[^\d.\-]", "", str(val).strip())
+        return np.nan
+    s = str(val).strip()
+    if s == "":
+        return np.nan
+    s = re.sub(r"[^\d.\-]", "", s)
     try:
-        return round(float(s), 2) if s not in ("", "-", ".", "-.") else 0.00
+        return round(float(s), 2) if s not in ("", "-", ".", "-.") else np.nan
     except ValueError:
-        return 0.00
+        return np.nan
 
 
 def is_html_content(raw: bytes) -> bool:
@@ -128,7 +131,7 @@ def parse_html_xls(raw: bytes) -> tuple[pd.DataFrame, dict]:
 def map_dataframe_columns(df: pd.DataFrame) -> pd.DataFrame:
     col_map = {str(c).strip().lower(): c for c in df.columns if c is not None}
 
-    def pick(candidates, default=0.00, is_str=False):
+    def pick(candidates, default=np.nan, is_str=False):
         for cand in candidates:
             if cand.lower() in col_map:
                 return df[col_map[cand.lower()]]
@@ -234,7 +237,6 @@ def parse_uploaded_file(uploaded_file) -> tuple[pd.DataFrame, dict]:
 
 
 def apply_editor_delta(base_df: pd.DataFrame, editor_state: dict | None) -> pd.DataFrame:
-    """st.session_state[editor_key]-এর edited/added/deleted rows প্রয়োগ করে কার্যকর DataFrame বানায়।"""
     d = enforce_dtypes(base_df)
     if not isinstance(editor_state, dict):
         return d
@@ -253,7 +255,7 @@ def apply_editor_delta(base_df: pd.DataFrame, editor_state: dict | None) -> pd.D
     if added_rows:
         new_recs = []
         for row in added_rows:
-            rec = {c: ("" if c in ("FO_Code", "FO_Name") else 0.00) for c in REQUIRED_COLS}
+            rec = {c: ("" if c in ("FO_Code", "FO_Name") else np.nan) for c in REQUIRED_COLS}
             if isinstance(row, dict):
                 for col, val in row.items():
                     if col in NUMERIC_COLS:
@@ -274,6 +276,8 @@ def apply_editor_delta(base_df: pd.DataFrame, editor_state: dict | None) -> pd.D
 
 def compute_comparison(df: pd.DataFrame) -> pd.DataFrame:
     d = enforce_dtypes(df)
+    for col in NUMERIC_COLS:
+        d[col] = d[col].fillna(0.00).round(2)
     for metric in ["Member", "Borrower", "Savings", "Loan", "Due"]:
         prev = d[f"{metric}_Prev"]
         curr = d[f"{metric}_Curr"]
@@ -467,7 +471,7 @@ column_config = {
     "FO_Name": st.column_config.TextColumn("Staff / FO Name", disabled=False),
 }
 for col in NUMERIC_COLS:
-    column_config[col] = st.column_config.NumberColumn(col, step=0.01, format="%.2f", disabled=False)
+    column_config[col] = st.column_config.NumberColumn(col, format="%.2f", disabled=False)
 
 st.data_editor(
     st.session_state.base_df,
@@ -477,7 +481,6 @@ st.data_editor(
     key=editor_key,
 )
 
-# ডেল্টা থেকে তৎক্ষণাৎ কার্যকর DataFrame তৈরি (টাইপ করা সংখ্যা সাথে সাথে ড্যাশবোর্ডে দেখাবে)
 working_df = apply_editor_delta(st.session_state.base_df, st.session_state.get(editor_key))
 
 if save_clicked:
@@ -485,6 +488,39 @@ if save_clicked:
     st.session_state.editor_ver += 1
     st.success("ম্যানুয়াল পরিবর্তন সেভ হয়েছে।")
     st.rerun()
+
+# --- Quick Cell Editor Fallback ---
+with st.expander("নির্দিষ্ট সারি/সেল দ্রুত পরিবর্তন করুন (গ্রিডে টাইপ না হলে)"):
+    row_options = list(range(len(working_df)))
+    sel_row = st.selectbox(
+        "সারি নির্বাচন করুন (0 থেকে শুরু)",
+        options=row_options,
+        format_func=lambda i: f"Row {i} — {working_df.loc[i, 'FO_Name'] or 'খালি'}",
+    )
+    with st.form("quick_row_form"):
+        qf1, qf2 = st.columns(2)
+        q_code = qf1.text_input("FO Code", value=str(working_df.loc[sel_row, "FO_Code"]))
+        q_name = qf2.text_input("Staff / FO Name", value=str(working_df.loc[sel_row, "FO_Name"]))
+        q_vals = {}
+        q_cols = st.columns(4)
+        for idx_c, col in enumerate(NUMERIC_COLS):
+            cur_val = working_df.loc[sel_row, col]
+            init_val = None if pd.isna(cur_val) else float(cur_val)
+            q_vals[col] = q_cols[idx_c % 4].number_input(
+                col,
+                value=init_val,
+                format="%.2f",
+                key=f"q_{sel_row}_{col}_{st.session_state.editor_ver}",
+            )
+        if st.form_submit_button("সারি আপডেট করুন"):
+            updated = working_df.copy()
+            updated.loc[sel_row, "FO_Code"] = q_code
+            updated.loc[sel_row, "FO_Name"] = q_name
+            for col, val in q_vals.items():
+                updated.loc[sel_row, col] = np.nan if val is None else round(float(val), 2)
+            st.session_state.base_df = enforce_dtypes(updated)
+            st.session_state.editor_ver += 1
+            st.rerun()
 
 # --- Comparison & KPIs ---
 comp = compute_comparison(working_df)

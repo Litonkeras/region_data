@@ -43,8 +43,8 @@ CORE_COLUMN_ALIASES = {
     "Member_Balance": ["memberbalance", "membercurr", "currmember", "member", "activemember", "memberprev", "prevmember"],
     "Savings_Balance": ["savingsbalance", "savingscurr", "currsavings", "savings", "savingsprev", "prevsavings"],
     "Loan_Outstanding": ["loanoutstanding", "loancurr", "outstanding", "loan", "principaloutstanding", "loanprev", "prevloan"],
-    "OTR_Curr": ["otr", "otrcurr", "ontimerecovery", "otrpercent"],
-    "PAR_Curr": ["par", "parcurr", "portfolioatrisk", "parpercent"],
+    "OTR_Curr": ["otr", "otrcurr", "otrpercent", "ontimerecovery"],
+    "PAR_Curr": ["par", "parcurr", "parpercent", "portfolioatrisk"],
 }
 
 DUE_COLUMN_ALIASES = {
@@ -411,10 +411,8 @@ def extract_core_and_due_frames(raw_df: pd.DataFrame, branch_label: str) -> tupl
     savings_bal = clean_num(CORE_COLUMN_ALIASES["Savings_Balance"])
     loan_out = clean_num(CORE_COLUMN_ALIASES["Loan_Outstanding"])
 
-    # OTR Prev = 100.0, PAR Prev = 0.0 (বাই ডিফল্ট); Curr মান ফাইল থেকে
     otr_curr = clean_num(CORE_COLUMN_ALIASES["OTR_Curr"])
     par_curr = clean_num(CORE_COLUMN_ALIASES["PAR_Curr"])
-
     otr_prev = pd.Series([DEFAULT_OTR_PREV] * n_rows, index=range(n_rows), dtype="float64")
     par_prev = pd.Series([DEFAULT_PAR_PREV] * n_rows, index=range(n_rows), dtype="float64")
 
@@ -565,19 +563,44 @@ def style_diff(df: pd.DataFrame, cols: list[str], inverse_cols: set[str] | None 
 
 
 def build_core_summary(core_df: pd.DataFrame, scope_title: str) -> str:
-    unique_borrowers = core_df["Borrower No"].replace("", np.nan).nunique() if "Borrower No" in core_df.columns else np.nan
-    member_val = float(unique_borrowers) if pd.notna(unique_borrowers) and unique_borrowers > 0 else core_df["Member Balance"].sum(min_count=1)
-    sav_val = core_df["Savings Balance"].sum(min_count=1)
-    loan_val = core_df["Loan Outstanding"].sum(min_count=1)
-    otr_avg = core_df["OTR Curr"].mean()
+    if core_df is None or core_df.empty:
+        return f"#### সারসংক্ষেপ — **{scope_title}**\n- কোনো তথ্য পাওয়া যায়নি।"
+
+    def num_series(col: str) -> pd.Series:
+        if col not in core_df.columns:
+            return pd.Series(np.nan, index=core_df.index, dtype="float64")
+        return pd.to_numeric(core_df[col], errors="coerce")
+
+    if "Borrower No" in core_df.columns:
+        unique_borrowers = core_df["Borrower No"].astype(str).str.strip().replace("", np.nan).nunique()
+    else:
+        unique_borrowers = np.nan
+
+    member_series = num_series("Member Balance")
+    member_val = (
+        float(unique_borrowers)
+        if pd.notna(unique_borrowers) and unique_borrowers > 0
+        else member_series.sum(min_count=1)
+    )
+    sav_val = num_series("Savings Balance").sum(min_count=1)
+    loan_val = num_series("Loan Outstanding").sum(min_count=1)
+
+    otr_series = num_series("OTR Curr")
+    par_series = num_series("PAR Curr")
+
+    otr_avg = otr_series.mean() if otr_series.notna().any() else np.nan
+    par_avg = par_series.mean() if par_series.notna().any() else np.nan
+
     otr_diff_avg = (otr_avg - DEFAULT_OTR_PREV) if pd.notna(otr_avg) else np.nan
-    par_avg = core_df["PAR Curr"].mean()
     par_diff_avg = (par_avg - DEFAULT_PAR_PREV) if pd.notna(par_avg) else np.nan
+
+    otr_diff_str = f"{otr_diff_avg:+.2f} pp" if pd.notna(otr_diff_avg) else "-"
+    par_diff_str = f"{par_diff_avg:+.2f} pp" if pd.notna(par_diff_avg) else "-"
 
     lines = [
         f"#### সারসংক্ষেপ — **{scope_title}**",
         f"- **সদস্য (Unique Borrower / Balance):** **{fmt2(member_val)}**, **সঞ্চয় স্থিতি:** **{fmt2(sav_val)}**, **ঋণস্থিতি:** **{fmt2(loan_val)}**।",
-        f"- **OTR (Prev {DEFAULT_OTR_PREV:.0f}% → Curr):** **{fmt2(otr_avg)}%** (**{otr_diff_avg:+.2f} pp**), **PAR (Prev {DEFAULT_PAR_PREV:.0f}% → Curr):** **{fmt2(par_avg)}%** (**{par_diff_avg:+.2f} pp**)।",
+        f"- **OTR (Prev {DEFAULT_OTR_PREV:.0f}% → Curr):** **{fmt2(otr_avg)}%** (**{otr_diff_str}**), **PAR (Prev {DEFAULT_PAR_PREV:.0f}% → Curr):** **{fmt2(par_avg)}%** (**{par_diff_str}**)।",
     ]
     if pd.notna(otr_avg) and otr_avg < 85:
         lines.append("- **করণীয়:** OTR কম; কেন্দ্রভিত্তিক আগাম ফলোআপ ও যৌথ মাঠ তদারকি জোরদার করুন।")
@@ -588,6 +611,8 @@ def build_core_summary(core_df: pd.DataFrame, scope_title: str) -> str:
 
 def train_otr_predictor(df: pd.DataFrame):
     features = ["Member Balance", "Savings Balance", "Loan Outstanding", "PAR Curr"]
+    if not set(features + ["OTR Curr"]).issubset(df.columns):
+        return None
     valid = df.dropna(subset=features + ["OTR Curr"])
     if len(valid) < 8:
         return None
@@ -649,6 +674,10 @@ due_view = (
     else (due_combined if selected_branch == "All Branches" else due_combined[due_combined["Branch"] == selected_branch].copy())
 )
 
+if core_view.empty:
+    st.warning("নির্বাচিত শাখার জন্য কোনো ডেটা পাওয়া যায়নি।")
+    st.stop()
+
 st.markdown(build_core_summary(core_view, selected_branch))
 
 tab_core, tab_due = st.tabs([
@@ -669,16 +698,14 @@ with tab_core:
         if not pred_df.empty:
             pred_df["Predicted OTR"] = predictor.predict(pred_df[feat_cols]).round(2)
             st.subheader("ML সম্ভাব্য OTR পূর্বাভাস")
-            st.dataframe(
-                pred_df[["Branch", "Field Officer", "Borrower No", "Loan No", "OTR Curr", "Predicted OTR", "PAR Curr"]],
-                use_container_width=True,
-            )
+            cols_to_show = [c for c in ["Branch", "Field Officer", "Borrower No", "Loan No", "OTR Curr", "Predicted OTR", "PAR Curr"] if c in pred_df.columns]
+            st.dataframe(pred_df[cols_to_show], use_container_width=True)
 
 with tab_due:
     if not due_view.empty:
         st.dataframe(style_diff(due_view, ["Due Diff"], inverse_cols={"Due Diff"}), use_container_width=True)
     else:
-        st.info("এই ফাইলে আলাদা বকেয়া (Due) কলাম পাওয়া যায়নি।")
+        st.info("এই ফাইলে আলাদা বকেয়া (Due) কলাম পাওয়া যায়নি।")
 
 excel_buf = io.BytesIO()
 with pd.ExcelWriter(excel_buf, engine="openpyxl") as writer:

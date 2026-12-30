@@ -26,14 +26,14 @@ st.set_page_config(
 )
 st.title("📊 SDI শাখা ও স্টাফভিত্তিক পূর্ববর্তী বনাম বর্তমান মাস তুলনা")
 
-DEFAULT_MANUAL_ROWS = [
-    {"Metric": "Member", "Prev": 476.00, "Curr": 484.00},
-    {"Metric": "Savings", "Prev": 4005185.00, "Curr": 4114722.00},
-    {"Metric": "Loan Outstanding", "Prev": 20629769.37, "Curr": 20641123.35},
-    {"Metric": "Total Due (Total)", "Prev": 4188184.42, "Curr": 4686909.28},
-    {"Metric": "OTR Curr (Avg %)", "Prev": 100.00, "Curr": 76.41},
-    {"Metric": "PAR Curr (Avg %)", "Prev": np.nan, "Curr": 37.34},
-]
+MANUAL_DEFAULTS = {
+    "Member": ("476", "484"),
+    "Savings": ("4005185", "4114722"),
+    "Loan Outstanding": ("20629769.37", "20641123.35"),
+    "Total Due (Total)": ("4188184.42", "4686909.28"),
+    "OTR Curr (Avg %)": ("100", "76.41"),
+    "PAR Curr (Avg %)": ("", "37.34"),
+}
 
 
 # ---------------------------------------------------------------------------
@@ -167,12 +167,13 @@ def _is_missing_scalar(val) -> bool:
     return False
 
 
-def to_num(val) -> float:
-    if _is_missing_scalar(val):
+def _parse_typed_number(raw_val) -> float:
+    if _is_missing_scalar(raw_val):
         return np.nan
-    s = str(val).strip()
-    if not s or s in {"-", "—", "nan", "None", ""}:
+    s = str(raw_val).strip()
+    if not s or s in {"-", "—", "nan", "None"}:
         return np.nan
+    s = s.replace(",", "")
     s = re.sub(r"[^\d.\-]", "", s)
     if s.count(".") > 1:
         parts = s.split(".")
@@ -181,6 +182,10 @@ def to_num(val) -> float:
         return float(s)
     except ValueError:
         return np.nan
+
+
+def to_num(val) -> float:
+    return _parse_typed_number(val)
 
 
 def fmt2(val) -> str:
@@ -592,31 +597,38 @@ def build_summary_from_comp(summary_comp: pd.DataFrame, scope_title: str) -> str
     return "\n".join(lines)
 
 
-def build_manual_summary_df() -> pd.DataFrame:
+def build_manual_summary_df() -> tuple[pd.DataFrame, str]:
     st.markdown("### ✍️ ম্যানুয়াল তথ্য টাইপ করুন (Prev বনাম Curr)")
     m1, m2, m3 = st.columns(3)
-    manual_branch = m1.text_input("শাখার নাম (Branch)", value="Khulshi")
-    manual_staff = m2.text_input("Field Officer Name", value="Md Monirul islam")
-    manual_period = m3.text_input("পিরিয়ড / মাস", value="Prev vs Curr")
+    manual_branch = m1.text_input("শাখার নাম (Branch)", value="Khulshi", key="manual_branch_input")
+    manual_staff = m2.text_input("Field Officer Name", value="Md Monirul islam", key="manual_staff_input")
+    manual_period = m3.text_input("পিরিয়ড / মাস", value="Prev vs Curr", key="manual_period_input")
 
-    edited = st.data_editor(
-        pd.DataFrame(DEFAULT_MANUAL_ROWS),
-        use_container_width=True,
-        hide_index=True,
-        num_rows="fixed",
-        column_config={
-            "Metric": st.column_config.TextColumn("Metric", disabled=True),
-            "Prev": st.column_config.NumberColumn("Prev", format="%.2f"),
-            "Curr": st.column_config.NumberColumn("Curr", format="%.2f"),
-        },
-        key="manual_comparison_editor",
-    )
+    h1, h2, h3 = st.columns([2.2, 1.5, 1.5])
+    h1.markdown("**Metric**")
+    h2.markdown("**Prev (কিবোর্ডে টাইপ করুন)**")
+    h3.markdown("**Curr (কিবোর্ডে টাইপ করুন)**")
 
     rows = []
-    for _, r in edited.iterrows():
-        metric = str(r["Metric"]).strip()
-        prev = to_num(r["Prev"])
-        curr = to_num(r["Curr"])
+    for metric, (def_prev, def_curr) in MANUAL_DEFAULTS.items():
+        c1, c2, c3 = st.columns([2.2, 1.5, 1.5])
+        c1.write(metric)
+        prev_txt = c2.text_input(
+            f"{metric} Prev",
+            value=def_prev,
+            label_visibility="collapsed",
+            key=f"prev_{metric}",
+        )
+        curr_txt = c3.text_input(
+            f"{metric} Curr",
+            value=def_curr,
+            label_visibility="collapsed",
+            key=f"curr_{metric}",
+        )
+
+        prev = _parse_typed_number(prev_txt)
+        curr = _parse_typed_number(curr_txt)
+
         if metric == "OTR Curr (Avg %)":
             base_prev = 100.00 if pd.isna(prev) else prev
             diff = (curr - base_prev) if pd.notna(curr) else np.nan
@@ -799,7 +811,7 @@ if st.button("Gemini দিয়ে আরও বিস্তারিত স�
 out_buf = io.BytesIO()
 with pd.ExcelWriter(out_buf, engine="openpyxl") as writer:
     summary_comp.to_excel(writer, sheet_name="Summary_Comparison", index=False)
-    if df_view is not None and not df_view.empty:
+    if df_view is not None and not df_view.empty and cols_show:
         df_view[cols_show].round(2).to_excel(writer, sheet_name="Staff_Comparison", index=False)
 
 st.download_button(

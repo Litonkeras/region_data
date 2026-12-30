@@ -177,15 +177,25 @@ def read_raw_excel_or_table(file_bytes: bytes, file_name: str) -> pd.DataFrame:
         return pd.read_csv(io.BytesIO(file_bytes), header=None)
     if name_lower.endswith(".tsv"):
         return pd.read_csv(io.BytesIO(file_bytes), sep="\t", header=None)
+
     if file_bytes.startswith(b"PK"):
         xl = pd.ExcelFile(io.BytesIO(file_bytes), engine="openpyxl")
+        for sh in xl.sheet_names:
+            cand = xl.parse(sh, header=None)
+            top_txt = " ".join(
+                str(x).lower() for x in cand.iloc[: min(8, len(cand))].values.ravel() if pd.notna(x)
+            )
+            if any(k in top_txt for k in ["field officer", "officer name", "otr", "par", "total due"]):
+                return cand
         return xl.parse(xl.sheet_names[0], header=None)
+
     if file_bytes.startswith(b"\xd0\xcf\x11\xe0"):
         try:
             xl = pd.ExcelFile(io.BytesIO(file_bytes), engine="xlrd")
             return xl.parse(xl.sheet_names[0], header=None)
         except Exception:
             pass
+
     if head.startswith((b"<html", b"<!doctype html", b"<table", b"<?xml", b"<ss:workbook", b"<workbook")):
         try:
             tables = pd.read_html(io.BytesIO(file_bytes))
@@ -197,6 +207,7 @@ def read_raw_excel_or_table(file_bytes: bytes, file_name: str) -> pd.DataFrame:
             return pd.read_xml(io.BytesIO(file_bytes))
         except Exception:
             pass
+
     for enc in ("utf-8-sig", "utf-16", "cp1252", "latin1"):
         try:
             sample = file_bytes[:4096].decode(enc, errors="ignore")
@@ -204,6 +215,7 @@ def read_raw_excel_or_table(file_bytes: bytes, file_name: str) -> pd.DataFrame:
                 return pd.read_csv(io.BytesIO(file_bytes), sep=None, engine="python", encoding=enc, header=None)
         except Exception:
             continue
+
     return pd.DataFrame()
 
 
@@ -280,9 +292,11 @@ def parse_tabular_cached(file_bytes: bytes, file_name: str) -> tuple[pd.DataFram
         if rows:
             return pd.DataFrame(rows), preview_txt
 
-    # Flat table fallback
+    # Flat table fallback (safe against scalar-only DataFrame error)
     header_row = [str(x).strip() for x in raw_df.iloc[0].tolist()]
     df = raw_df.iloc[1:].copy()
+    if df.empty:
+        return pd.DataFrame(), preview_txt
     df.columns = header_row
 
     def find_col(cols, cands):
@@ -292,6 +306,16 @@ def parse_tabular_cached(file_bytes: bytes, file_name: str) -> tuple[pd.DataFram
             if k in norm:
                 return norm[k]
         return None
+
+    def col_or_nan(col_name: str | None, numeric: bool = False):
+        if col_name is None or col_name not in df.columns:
+            return (
+                pd.Series([np.nan] * len(df), index=df.index)
+                if numeric
+                else pd.Series(["Unknown"] * len(df), index=df.index)
+            )
+        s = df[col_name]
+        return s.map(to_num) if numeric else s.astype(str).str.strip()
 
     c_name = find_col(df.columns, ["fieldofficername", "officername", "name"])
     c_mp = find_col(df.columns, ["memberprev", "prev"])
@@ -306,19 +330,19 @@ def parse_tabular_cached(file_bytes: bytes, file_name: str) -> tuple[pd.DataFram
     c_par = find_col(df.columns, ["parcurr", "par"])
 
     out = pd.DataFrame({
-        "Branch": file_name.rsplit(".", 1)[0],
-        "Period": "Uploaded Tabular",
-        "Field Officer Name": df[c_name].astype(str).str.strip() if c_name else "Unknown",
-        "Member_Prev": df[c_mp].map(to_num) if c_mp else np.nan,
-        "Member_Curr": df[c_mc].map(to_num) if c_mc else np.nan,
-        "Savings_Prev": df[c_sp].map(to_num) if c_sp else np.nan,
-        "Savings_Curr": df[c_sc].map(to_num) if c_sc else np.nan,
-        "Loan_Prev": df[c_lp].map(to_num) if c_lp else np.nan,
-        "Loan_Curr": df[c_lc].map(to_num) if c_lc else np.nan,
-        "Due_Prev_Total": df[c_dp].map(to_num) if c_dp else np.nan,
-        "Total_Due_Curr": df[c_dc].map(to_num) if c_dc else np.nan,
-        "OTR_Curr": df[c_otr].map(to_num) if c_otr else np.nan,
-        "PAR_Curr": df[c_par].map(to_num) if c_par else np.nan,
+        "Branch": pd.Series([file_name.rsplit(".", 1)[0]] * len(df), index=df.index),
+        "Period": pd.Series(["Uploaded Tabular"] * len(df), index=df.index),
+        "Field Officer Name": col_or_nan(c_name, numeric=False),
+        "Member_Prev": col_or_nan(c_mp, numeric=True),
+        "Member_Curr": col_or_nan(c_mc, numeric=True),
+        "Savings_Prev": col_or_nan(c_sp, numeric=True),
+        "Savings_Curr": col_or_nan(c_sc, numeric=True),
+        "Loan_Prev": col_or_nan(c_lp, numeric=True),
+        "Loan_Curr": col_or_nan(c_lc, numeric=True),
+        "Due_Prev_Total": col_or_nan(c_dp, numeric=True),
+        "Total_Due_Curr": col_or_nan(c_dc, numeric=True),
+        "OTR_Curr": col_or_nan(c_otr, numeric=True),
+        "PAR_Curr": col_or_nan(c_par, numeric=True),
     })
     num_cols = ["Member_Prev", "Member_Curr", "Savings_Prev", "Savings_Curr", "Loan_Prev", "Loan_Curr", "Total_Due_Curr"]
     out = out[out[num_cols].notna().any(axis=1)].copy()

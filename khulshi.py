@@ -26,21 +26,28 @@ st.set_page_config(
 )
 st.title("📊 SDI শাখা ও স্টাফভিত্তিক পূর্ববর্তী বনাম বর্তমান মাস তুলনা")
 
+DEFAULT_MANUAL_ROWS = [
+    {"Metric": "Member", "Prev": 476.00, "Curr": 484.00},
+    {"Metric": "Savings", "Prev": 4005185.00, "Curr": 4114722.00},
+    {"Metric": "Loan Outstanding", "Prev": 20629769.37, "Curr": 20641123.35},
+    {"Metric": "Total Due (Total)", "Prev": 4188184.42, "Curr": 4686909.28},
+    {"Metric": "OTR Curr (Avg %)", "Prev": 100.00, "Curr": 76.41},
+    {"Metric": "PAR Curr (Avg %)", "Prev": np.nan, "Curr": 37.34},
+]
+
 
 # ---------------------------------------------------------------------------
-# Grid-Aware HTML Table Parser (No lxml required, supports colspan/rowspan)
+# Grid-Aware HTML Table Parser (No lxml required)
 # ---------------------------------------------------------------------------
 class _GridHTMLTableParser(HTMLParser):
     def __init__(self):
         super().__init__()
         self.tables: list[list[list[str]]] = []
         self.header_texts: list[str] = []
-
         self._in_header_div = False
         self._in_table = False
         self._in_row = False
         self._in_cell = False
-
         self._grid: list[list[str]] = []
         self._span_carry: dict[tuple[int, int], str] = {}
         self._row_idx = 0
@@ -51,7 +58,6 @@ class _GridHTMLTableParser(HTMLParser):
     def _place_cell(self, row_idx: int, text: str, colspan: int, rowspan: int):
         while len(self._grid) <= row_idx:
             self._grid.append([])
-
         row = self._grid[row_idx]
         col_idx = 0
 
@@ -84,11 +90,8 @@ class _GridHTMLTableParser(HTMLParser):
     def handle_starttag(self, tag, attrs):
         t = tag.lower()
         attr_map = {str(k).lower(): v for k, v in attrs}
-        cls = str(attr_map.get("class", ""))
-
-        if t == "div" and "report-header" in cls:
+        if t == "div" and "report-header" in str(attr_map.get("class", "")):
             self._in_header_div = True
-
         if t == "table":
             self._in_table = True
             self._grid = []
@@ -117,7 +120,6 @@ class _GridHTMLTableParser(HTMLParser):
             self._place_cell(self._row_idx, txt, self._cell_colspan, self._cell_rowspan)
             self._in_cell = False
         elif self._in_row and t == "tr":
-            # Flush any remaining carried rowspans on this row
             pending = [k for k in self._span_carry if k[0] == self._row_idx]
             for r_i, c_i in sorted(pending):
                 val = self._span_carry.pop((r_i, c_i))
@@ -246,7 +248,6 @@ def _detect_due_total_cols(df: pd.DataFrame) -> tuple[int, int]:
         .map(lambda x: "" if _is_missing_scalar(x) else str(x).strip().lower())
         .tolist()
     )
-
     prev_candidates = [i for i, (h0, h1) in enumerate(zip(r0, r1)) if "previous" in h0 and "total" in h1]
     curr_candidates = [i for i, (h0, h1) in enumerate(zip(r0, r1)) if "current" in h0 and "total" in h1]
 
@@ -259,21 +260,18 @@ def _detect_due_total_cols(df: pd.DataFrame) -> tuple[int, int]:
             due_prev_col = 18 if df.shape[1] > 18 else max(0, df.shape[1] - 7)
         if due_curr_col >= df.shape[1] or sample_rows.iloc[:, due_curr_col].map(to_num).notna().sum() == 0:
             due_curr_col = 24 if df.shape[1] > 24 else max(0, df.shape[1] - 3)
-
     return due_prev_col, due_curr_col
 
 
 def _extract_branch_from_header(header_info: str, fallback: str) -> str:
     m = re.search(r"Branch(?:\s*Name\s*&?\s*Code)?\s*:\s*([^|]+)", header_info, flags=re.I)
-    if m:
-        val = m.group(1).strip()
-        if val:
-            return f"{fallback} — {val}"
+    if m and m.group(1).strip():
+        return f"{fallback} — {m.group(1).strip()}"
     return fallback
 
 
 # ---------------------------------------------------------------------------
-# Universal Tabular / XLS / HTML Reader
+# Universal Tabular / XLS / HTML / PDF Readers
 # ---------------------------------------------------------------------------
 def _read_any_tabular_sheets(file_bytes: bytes, file_name: str) -> tuple[list[tuple[str, pd.DataFrame]], list[str]]:
     name_lower = file_name.lower()
@@ -281,7 +279,6 @@ def _read_any_tabular_sheets(file_bytes: bytes, file_name: str) -> tuple[list[tu
     sheets: list[tuple[str, pd.DataFrame]] = []
     notes: list[str] = []
 
-    # 1. XLSX / ZIP
     if file_bytes.startswith(b"PK"):
         try:
             xl = pd.ExcelFile(io.BytesIO(file_bytes), engine="openpyxl")
@@ -291,7 +288,6 @@ def _read_any_tabular_sheets(file_bytes: bytes, file_name: str) -> tuple[list[tu
         except Exception as exc:
             notes.append(f"openpyxl error: {exc}")
 
-    # 2. Legacy OLE2 XLS
     if file_bytes.startswith(b"\xd0\xcf\x11\xe0"):
         try:
             xl = pd.ExcelFile(io.BytesIO(file_bytes), engine="xlrd")
@@ -301,7 +297,6 @@ def _read_any_tabular_sheets(file_bytes: bytes, file_name: str) -> tuple[list[tu
         except Exception as exc:
             notes.append(f"xlrd error: {exc}")
 
-    # Decode once for HTML / XML / CSV checks
     decoded_variants = []
     for enc in ("utf-8-sig", "utf-16", "utf-16le", "utf-16be", "cp1252", "latin1"):
         try:
@@ -311,15 +306,12 @@ def _read_any_tabular_sheets(file_bytes: bytes, file_name: str) -> tuple[list[tu
         except Exception:
             continue
 
-    # 3. HTML / Scroll-report disguised as .xls (stdlib parser, no lxml needed)
     for enc, txt in decoded_variants:
         low_txt = txt[:4000].lower()
         if any(tok in low_txt for tok in ("<html", "<table", "<!doctype", "scroll-report", "<tr", "<td")):
             dfs, hdr_info = _parse_html_tables_stdlib(txt)
             if dfs:
                 branch_label = _extract_branch_from_header(hdr_info, base_name)
-                if hdr_info:
-                    notes.append(f"HTML({enc}): {hdr_info}")
                 for idx, tb in enumerate(dfs):
                     if not tb.empty:
                         sheets.append((f"{branch_label} [HTML#{idx + 1}]", tb))
@@ -327,7 +319,6 @@ def _read_any_tabular_sheets(file_bytes: bytes, file_name: str) -> tuple[list[tu
             notes.append(f"HTML({enc}) detected but 0 tables extracted")
             break
 
-    # 4. CSV / TSV explicit
     if name_lower.endswith(".csv"):
         try:
             return [(base_name, pd.read_csv(io.BytesIO(file_bytes), header=None, on_bad_lines="skip"))], notes
@@ -339,7 +330,6 @@ def _read_any_tabular_sheets(file_bytes: bytes, file_name: str) -> tuple[list[tu
         except Exception as exc:
             notes.append(f"tsv error: {exc}")
 
-    # 5. Delimited text fallback (only if not HTML-like)
     for enc, txt in decoded_variants:
         sample = txt[:4096]
         if "<" in sample and ">" in sample:
@@ -352,25 +342,17 @@ def _read_any_tabular_sheets(file_bytes: bytes, file_name: str) -> tuple[list[tu
             except Exception as exc:
                 notes.append(f"csv_auto({enc}) error: {exc}")
 
-    hex_head = file_bytes[:32].hex(" ")
-    ascii_head = re.sub(r"[^\x20-\x7e]", ".", file_bytes[:120].decode("latin1", errors="replace"))
-    notes.append(f"size={len(file_bytes)} bytes | hex={hex_head} | head={ascii_head}")
     return sheets, notes
 
 
-# ---------------------------------------------------------------------------
-# Sheet Extractors & Parsers (Cached)
-# ---------------------------------------------------------------------------
 def _extract_matrix_from_sheet(raw_df: pd.DataFrame, branch_label: str) -> pd.DataFrame:
     if raw_df.shape[0] < 3 or raw_df.shape[1] < 6:
         return pd.DataFrame()
-
     header_end = 2
     for i in range(min(8, len(raw_df))):
         row_low = _row_text_lower(raw_df.iloc[i].tolist())
         if ("prev" in row_low or "previous" in row_low) and ("curr" in row_low or "current" in row_low):
             header_end = i
-
     data_start = header_end + 1
     if data_start < len(raw_df):
         sub_vals = [str(x).strip() for x in raw_df.iloc[data_start].tolist() if not _is_missing_scalar(x) and pd.notna(x)]
@@ -426,7 +408,6 @@ def _extract_matrix_from_sheet(raw_df: pd.DataFrame, branch_label: str) -> pd.Da
 def _extract_flat_from_sheet(raw_df: pd.DataFrame, branch_label: str) -> pd.DataFrame:
     if raw_df.shape[0] < 2:
         return pd.DataFrame()
-
     header_idx = 0
     for i in range(min(10, len(raw_df))):
         row_txt = _row_text_lower(raw_df.iloc[i].tolist())
@@ -453,32 +434,20 @@ def _extract_flat_from_sheet(raw_df: pd.DataFrame, branch_label: str) -> pd.Data
         s = df[col_name]
         return s.map(to_num) if numeric else s.map(lambda x: "Unknown" if _is_missing_scalar(x) or pd.isna(x) else str(x).strip())
 
-    c_name = find_col(df.columns, ["fieldofficername", "officername", "staffname", "name"])
-    c_mp = find_col(df.columns, ["memberprev", "prevmember", "prev"])
-    c_mc = find_col(df.columns, ["membercurr", "currmember", "member"])
-    c_sp = find_col(df.columns, ["savingsprev", "prevsavings"])
-    c_sc = find_col(df.columns, ["savingscurr", "currsavings", "savings"])
-    c_lp = find_col(df.columns, ["loanprev", "prevloan"])
-    c_lc = find_col(df.columns, ["loancurr", "loan"])
-    c_dp = find_col(df.columns, ["dueprev", "totaldueprevious", "previousdue"])
-    c_dc = find_col(df.columns, ["totalduecurrent", "totaldue", "due"])
-    c_otr = find_col(df.columns, ["otrcurr", "otr"])
-    c_par = find_col(df.columns, ["parcurr", "par"])
-
     out = pd.DataFrame({
         "Branch": pd.Series(str(branch_label), index=df.index, dtype="object"),
         "Period": pd.Series("Uploaded Tabular", index=df.index, dtype="object"),
-        "Field Officer Name": col_or_series(c_name, numeric=False),
-        "Member_Prev": col_or_series(c_mp, numeric=True),
-        "Member_Curr": col_or_series(c_mc, numeric=True),
-        "Savings_Prev": col_or_series(c_sp, numeric=True),
-        "Savings_Curr": col_or_series(c_sc, numeric=True),
-        "Loan_Prev": col_or_series(c_lp, numeric=True),
-        "Loan_Curr": col_or_series(c_lc, numeric=True),
-        "Due_Prev_Total": col_or_series(c_dp, numeric=True),
-        "Total_Due_Curr": col_or_series(c_dc, numeric=True),
-        "OTR_Curr": col_or_series(c_otr, numeric=True),
-        "PAR_Curr": col_or_series(c_par, numeric=True),
+        "Field Officer Name": col_or_series(find_col(df.columns, ["fieldofficername", "officername", "staffname", "name"]), False),
+        "Member_Prev": col_or_series(find_col(df.columns, ["memberprev", "prevmember", "prev"]), True),
+        "Member_Curr": col_or_series(find_col(df.columns, ["membercurr", "currmember", "member"]), True),
+        "Savings_Prev": col_or_series(find_col(df.columns, ["savingsprev", "prevsavings"]), True),
+        "Savings_Curr": col_or_series(find_col(df.columns, ["savingscurr", "currsavings", "savings"]), True),
+        "Loan_Prev": col_or_series(find_col(df.columns, ["loanprev", "prevloan"]), True),
+        "Loan_Curr": col_or_series(find_col(df.columns, ["loancurr", "loan"]), True),
+        "Due_Prev_Total": col_or_series(find_col(df.columns, ["dueprev", "totaldueprevious", "previousdue"]), True),
+        "Total_Due_Curr": col_or_series(find_col(df.columns, ["totalduecurrent", "totaldue", "due"]), True),
+        "OTR_Curr": col_or_series(find_col(df.columns, ["otrcurr", "otr"]), True),
+        "PAR_Curr": col_or_series(find_col(df.columns, ["parcurr", "par"]), True),
     })
     num_cols = ["Member_Prev", "Member_Curr", "Savings_Prev", "Savings_Curr", "Loan_Prev", "Loan_Curr", "Total_Due_Curr"]
     return out[out[num_cols].notna().any(axis=1)].copy()
@@ -488,7 +457,6 @@ def _extract_flat_from_sheet(raw_df: pd.DataFrame, branch_label: str) -> pd.Data
 def parse_sdi_pdf_cached(file_bytes: bytes, file_name: str) -> tuple[pd.DataFrame, str]:
     with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
         text = "\n".join(p.extract_text() or "" for p in pdf.pages)
-
     m_branch = re.search(r"Branch Name & Code\s*:\s*(.+)", text)
     branch_name = m_branch.group(1).strip() if m_branch else file_name.rsplit(".", 1)[0]
     m_period = re.search(r"(\d{2}-\d{2}-\d{4}\s*(?:To|Το|to)\s*\d{2}-\d{2}-\d{4})", text)
@@ -497,7 +465,6 @@ def parse_sdi_pdf_cached(file_bytes: bytes, file_name: str) -> tuple[pd.DataFram
     lines = [re.sub(r"\s+", " ", ln).strip() for ln in text.splitlines() if ln.strip()]
     fo_rows = []
     fo_pattern = re.compile(r"^(?:\d+\s+)?(\d{3,6})\s+(.+?)\s+(\d+)\s+(\d+)\s+(-?\d[\d,\.\s-]*)$")
-
     for ln in lines:
         low = ln.lower()
         if low.startswith(("total", "changes", "sl. no", "periodical", "branch name")):
@@ -535,11 +502,7 @@ def parse_tabular_cached(file_bytes: bytes, file_name: str) -> tuple[pd.DataFram
     sheets, notes = _read_any_tabular_sheets(file_bytes, file_name)
     if not sheets:
         return pd.DataFrame(), "Sheet/Table read failed\n" + "\n".join(notes)
-
     preview_lines = [f"Sheets: {[s[0] for s in sheets]}", sheets[0][1].head(5).to_string()]
-    if notes:
-        preview_lines.append("Notes: " + " | ".join(notes))
-
     collected = []
     for label, raw_df in sheets:
         if raw_df is None or raw_df.empty:
@@ -551,10 +514,8 @@ def parse_tabular_cached(file_bytes: bytes, file_name: str) -> tuple[pd.DataFram
         flat = _extract_flat_from_sheet(raw_df, label)
         if not flat.empty:
             collected.append(flat)
-
     if not collected:
         return pd.DataFrame(), "\n".join(preview_lines)
-
     return pd.concat(collected, ignore_index=True), "\n".join(preview_lines)
 
 
@@ -602,114 +563,178 @@ def style_diff(df: pd.DataFrame, cols: list[str]):
     return df.style.map(clr, subset=existing) if existing else df.style
 
 
-def build_rule_based_summary(selected_branch: str, selected_staff_name: str, df_branch: pd.DataFrame, df_view: pd.DataFrame) -> str:
-    mem_diff = df_view["Member_Diff"].sum()
-    sav_diff = df_view["Savings_Diff"].sum()
-    loan_diff = df_view["Loan_Diff"].sum()
+def build_summary_from_comp(summary_comp: pd.DataFrame, scope_title: str) -> str:
+    lookup = summary_comp.set_index("Metric")
+    otr_curr = lookup.loc["OTR Curr (Avg %)", "Curr"]
+    otr_diff = lookup.loc["OTR Curr (Avg %)", "Diff"]
+    par_curr = lookup.loc["PAR Curr (Avg %)", "Curr"]
+    due_prev = lookup.loc["Total Due (Total)", "Prev"]
+    due_curr = lookup.loc["Total Due (Total)", "Curr"]
+    due_diff = lookup.loc["Total Due (Total)", "Diff"]
+    mem_diff = lookup.loc["Member", "Diff"]
+    sav_diff = lookup.loc["Savings", "Diff"]
+    loan_diff = lookup.loc["Loan Outstanding", "Diff"]
+
+    lines = [
+        f"#### পরামর্শ ও করণীয় — **{scope_title}**",
+        f"- **বর্তমান চিত্র:** OTR **{fmt2(otr_curr)}%** (vs 100%: **{otr_diff:+.2f} pp**), PAR **{fmt2(par_curr)}%**, Total Due **{fmt2(due_prev)} → {fmt2(due_curr)}** (**{due_diff:+.2f}**)।",
+        f"- **পূর্ববর্তী বনাম বর্তমান:** সদস্য **{mem_diff:+.0f}**, সঞ্চয় **{sav_diff:+,.2f}**, ঋণস্থিতি **{loan_diff:+,.2f}**।",
+    ]
+    if pd.notna(otr_curr) and otr_curr < 85:
+        lines.append("- **OTR উন্নতির করণীয়:** কিস্তি আদায় বেশ কম; কেন্দ্রভিত্তিক ২ দিন আগে রিমাইন্ডার এবং শাখা ব্যবস্থাপকের সাথে যৌথ মাঠ ভিজিট করুন।")
+    elif pd.notna(otr_curr) and otr_curr < 92:
+        lines.append("- **OTR উন্নতির করণীয়:** সাপ্তাহিক ওভারডিউ তালিকা আলাদা করে সকালের রুট প্ল্যানে রাখুন।")
+    else:
+        lines.append("- **OTR ধরে রাখার করণীয়:** ধারাবাহিকতা বজায় রেখে নতুন ঋণ ছাড়ার আগে কিস্তি শৃঙ্খলা যাচাই করুন।")
+
+    if pd.notna(par_curr) and par_curr > 25:
+        lines.append("- **PAR কমানোর করণীয়:** PAR ঝুঁকিপূর্ণ; ১৫ দিনের বিশেষ রিকভারি ড্রাইভ ও কেন্দ্র কমিটির মাধ্যমে ফলোআপ করুন।")
+    return "\n".join(lines)
+
+
+def build_manual_summary_df() -> pd.DataFrame:
+    st.markdown("### ✍️ ম্যানুয়াল তথ্য টাইপ করুন (Prev বনাম Curr)")
+    m1, m2, m3 = st.columns(3)
+    manual_branch = m1.text_input("শাখার নাম (Branch)", value="Khulshi")
+    manual_staff = m2.text_input("Field Officer Name", value="Md Monirul islam")
+    manual_period = m3.text_input("পিরিয়ড / মাস", value="Prev vs Curr")
+
+    edited = st.data_editor(
+        pd.DataFrame(DEFAULT_MANUAL_ROWS),
+        use_container_width=True,
+        hide_index=True,
+        num_rows="fixed",
+        column_config={
+            "Metric": st.column_config.TextColumn("Metric", disabled=True),
+            "Prev": st.column_config.NumberColumn("Prev", format="%.2f"),
+            "Curr": st.column_config.NumberColumn("Curr", format="%.2f"),
+        },
+        key="manual_comparison_editor",
+    )
+
+    rows = []
+    for _, r in edited.iterrows():
+        metric = str(r["Metric"]).strip()
+        prev = to_num(r["Prev"])
+        curr = to_num(r["Curr"])
+        if metric == "OTR Curr (Avg %)":
+            base_prev = 100.00 if pd.isna(prev) else prev
+            diff = (curr - base_prev) if pd.notna(curr) else np.nan
+            status = "ঘাটতি (vs 100%)" if pd.notna(curr) and curr < base_prev else "লক্ষ্য পূরণ"
+            prev_out = base_prev
+        elif metric == "PAR Curr (Avg %)":
+            diff = (curr - prev) if (pd.notna(curr) and pd.notna(prev)) else curr
+            status = "উচ্চ ঝুঁকি" if pd.notna(curr) and curr > 20 else "নিয়ন্ত্রণে"
+            prev_out = prev
+        else:
+            diff = (curr - prev) if (pd.notna(curr) and pd.notna(prev)) else np.nan
+            if metric == "Total Due (Total)":
+                status = "বৃদ্ধি (ঝুঁকি)" if pd.notna(diff) and diff > 0 else "মনিটর করুন"
+            else:
+                status = "বৃদ্ধি" if pd.notna(diff) and diff >= 0 else "হ্রাস"
+            prev_out = prev
+
+        rows.append({
+            "Metric": metric,
+            "Prev": round(prev_out, 2) if pd.notna(prev_out) else np.nan,
+            "Curr": round(curr, 2) if pd.notna(curr) else np.nan,
+            "Diff": round(diff, 2) if pd.notna(diff) else np.nan,
+            "Status": status,
+        })
+
+    comp_df = pd.DataFrame(rows)
+    scope_title = f"{manual_branch} — {manual_staff} ({manual_period})"
+    return comp_df, scope_title
+
+
+# ---------------------------------------------------------------------------
+# Input Mode Selector
+# ---------------------------------------------------------------------------
+input_mode = st.radio(
+    "তথ্য দেওয়ার মাধ্যম নির্বাচন করুন",
+    ["ম্যানুয়াল টাইপ (Manual Entry)", "ফাইল আপলোড (PDF / Excel / CSV)"],
+    horizontal=True,
+)
+
+summary_comp = None
+df_view = None
+cols_show = None
+df_branch = None
+selected_branch = "সব শাখা (All Branches)"
+selected_staff_name = "সব স্টাফ (All Staff)"
+scope_title = ""
+
+if input_mode == "ম্যানুয়াল টাইপ (Manual Entry)":
+    summary_comp, scope_title = build_manual_summary_df()
+else:
+    uploaded_files = st.file_uploader(
+        "এক বা একাধিক PDF / Excel / CSV ফাইল আপলোড করুন",
+        type=["pdf", "xlsx", "xls", "csv", "tsv"],
+        accept_multiple_files=True,
+        key="mobile_safe_uploader",
+    )
+    if not uploaded_files:
+        st.info("ফাইল না থাকলে উপরে **ম্যানুয়াল টাইপ (Manual Entry)** সিলেক্ট করে সরাসরি তথ্য লিখুন।")
+        st.stop()
+
+    frames = []
+    previews = {}
+    for f in uploaded_files:
+        try:
+            raw = f.getvalue()
+            if f.name.lower().endswith(".pdf"):
+                df_fo, prev = parse_sdi_pdf_cached(raw, f.name)
+            else:
+                df_fo, prev = parse_tabular_cached(raw, f.name)
+            previews[f.name] = prev
+            if df_fo is not None and not df_fo.empty:
+                frames.append(df_fo)
+        except Exception as exc:
+            st.warning(f"`{f.name}` প্রসেস করতে সমস্যা হয়েছে: {exc}")
+
+    if not frames:
+        st.error("আপলোড করা ফাইল থেকে ডেটা পার্স করা যায়নি।")
+        for fname, prev in previews.items():
+            with st.expander(f"প্রিভিউ: {fname}"):
+                st.text(prev[:2000])
+        st.stop()
+
+    df_all = enrich_metrics(pd.concat(frames, ignore_index=True))
+    branches = sorted(df_all["Branch"].dropna().unique().tolist())
+    f1, f2 = st.columns(2)
+    selected_branch = f1.selectbox("শাখা নির্বাচন করুন (Branch)", ["সব শাখা (All Branches)"] + branches)
+    df_branch = df_all if selected_branch == "সব শাখা (All Branches)" else df_all[df_all["Branch"] == selected_branch]
+
+    staff_names = ["সব স্টাফ (All Staff)"] + sorted(df_branch["Field Officer Name"].dropna().unique().tolist())
+    selected_staff_name = f2.selectbox("Field Officer Name নির্বাচন করুন", staff_names)
+
+    df_view = (
+        df_branch.copy()
+        if selected_staff_name == "সব স্টাফ (All Staff)"
+        else df_branch[df_branch["Field Officer Name"] == selected_staff_name].copy()
+    )
+    scope_title = f"{selected_branch} — {selected_staff_name}"
+
+    mem_prev, mem_curr = df_view["Member_Prev"].sum(), df_view["Member_Curr"].sum()
+    sav_prev, sav_curr = df_view["Savings_Prev"].sum(), df_view["Savings_Curr"].sum()
+    loan_prev, loan_curr = df_view["Loan_Prev"].sum(), df_view["Loan_Curr"].sum()
     due_prev = df_view["Due_Prev_Total"].sum(min_count=1)
     due_curr = df_view["Total_Due_Curr"].sum(min_count=1)
     due_diff = (due_curr - due_prev) if pd.notna(due_prev) and pd.notna(due_curr) else np.nan
-    otr_curr = df_view["OTR_Curr"].mean()
-    par_curr = df_view["PAR_Curr"].mean()
-    otr_gap = 100.0 - otr_curr if pd.notna(otr_curr) else 0.0
+    otr_curr, par_curr = df_view["OTR_Curr"].mean(), df_view["PAR_Curr"].mean()
 
-    if selected_staff_name != "সব স্টাফ (All Staff)":
-        row = df_view.iloc[0]
-        return "\n".join([
-            f"#### কর্মীভিত্তিক পরামর্শ — **{selected_staff_name}** (শাখা: **{row['Branch']}**)",
-            f"- **বর্তমান চিত্র:** OTR **{fmt2(otr_curr)}%** (ঘাটতি **{fmt2(otr_gap)} pp**), PAR **{fmt2(par_curr)}%**, Total Due **{fmt2(due_prev)} → {fmt2(due_curr)}** (**{due_diff:+,.2f}**)।",
-            f"- **পূর্ববর্তী বনাম বর্তমান:** সদস্য **{mem_diff:+.0f}**, সঞ্চয় **{sav_diff:+,.2f}**, ঋণস্থিতি **{loan_diff:+,.2f}**।",
-            f"- **করণীয়:** **{selected_staff_name}**-এর ওভারডিউ ও PAR কমাতে কেন্দ্রভিত্তিক ২ দিন আগে রিমাইন্ডার ও সাপ্তাহিক ফলোআপ করুন।",
-        ])
-
-    if selected_branch != "সব শাখা (All Branches)":
-        worst_fo = df_branch.sort_values(["OTR_Curr", "PAR_Curr"], ascending=[True, False]).iloc[0]
-        best_fo = df_branch.sort_values(["OTR_Curr", "PAR_Curr"], ascending=[False, True]).iloc[0]
-        return "\n".join([
-            f"#### শাখাভিত্তিক পরামর্শ — **{selected_branch}** (সব স্টাফ)",
-            f"- **সার্বিক চিত্র:** গড় OTR **{fmt2(otr_curr)}%**, গড় PAR **{fmt2(par_curr)}%**, Total Due **{fmt2(due_prev)} → {fmt2(due_curr)}**।",
-            f"- **সর্বোচ্চ নজরদারি:** **{worst_fo['Field Officer Name']}** (OTR {fmt2(worst_fo['OTR_Curr'])}%, PAR {fmt2(worst_fo['PAR_Curr'])}%)।",
-            f"- **সেরা পারফরমার:** **{best_fo['Field Officer Name']}** (OTR {fmt2(best_fo['OTR_Curr'])}%, PAR {fmt2(best_fo['PAR_Curr'])}%)।",
-        ])
-
-    return "\n".join([
-        "#### সামগ্রিক পরামর্শ — সব শাখা ও সব স্টাফ",
-        f"- **সার্বিক চিত্র:** গড় OTR **{fmt2(otr_curr)}%**, গড় PAR **{fmt2(par_curr)}%**, Total Due **{fmt2(due_prev)} → {fmt2(due_curr)}**।",
+    summary_comp = pd.DataFrame([
+        {"Metric": "Member", "Prev": round(mem_prev, 2), "Curr": round(mem_curr, 2), "Diff": round(mem_curr - mem_prev, 2), "Status": "বৃদ্ধি" if mem_curr >= mem_prev else "হ্রাস"},
+        {"Metric": "Savings", "Prev": round(sav_prev, 2), "Curr": round(sav_curr, 2), "Diff": round(sav_curr - sav_prev, 2), "Status": "বৃদ্ধি" if sav_curr >= sav_prev else "হ্রাস"},
+        {"Metric": "Loan Outstanding", "Prev": round(loan_prev, 2), "Curr": round(loan_curr, 2), "Diff": round(loan_curr - loan_prev, 2), "Status": "বৃদ্ধি" if loan_curr >= loan_prev else "হ্রাস"},
+        {"Metric": "Total Due (Total)", "Prev": round(due_prev, 2) if pd.notna(due_prev) else np.nan, "Curr": round(due_curr, 2) if pd.notna(due_curr) else np.nan, "Diff": round(due_diff, 2) if pd.notna(due_diff) else np.nan, "Status": "বৃদ্ধি (ঝুঁকি)" if pd.notna(due_diff) and due_diff > 0 else "মনিটর করুন"},
+        {"Metric": "OTR Curr (Avg %)", "Prev": 100.00, "Curr": round(otr_curr, 2) if pd.notna(otr_curr) else np.nan, "Diff": round(otr_curr - 100.0, 2) if pd.notna(otr_curr) else np.nan, "Status": "ঘাটতি (vs 100%)" if pd.notna(otr_curr) and otr_curr < 100 else "লক্ষ্য পূরণ"},
+        {"Metric": "PAR Curr (Avg %)", "Prev": np.nan, "Curr": round(par_curr, 2) if pd.notna(par_curr) else np.nan, "Diff": round(par_curr, 2) if pd.notna(par_curr) else np.nan, "Status": "উচ্চ ঝুঁকি" if pd.notna(par_curr) and par_curr > 20 else "নিয়ন্ত্রণে"},
     ])
-
-
-# ---------------------------------------------------------------------------
-# Upload & Parsing
-# ---------------------------------------------------------------------------
-uploaded_files = st.file_uploader(
-    "এক বা একাধিক PDF / Excel / CSV ফাইল আপলোড করুন",
-    type=["pdf", "xlsx", "xls", "csv", "tsv"],
-    accept_multiple_files=True,
-    key="mobile_safe_uploader",
-)
-
-if not uploaded_files:
-    st.info("উপরের বক্স থেকে এক বা একাধিক শাখার Periodical Progress Excel বা PDF আপলোড করুন।")
-    st.stop()
-
-frames = []
-previews = {}
-for f in uploaded_files:
-    try:
-        raw = f.getvalue()
-        if f.name.lower().endswith(".pdf"):
-            df_fo, prev = parse_sdi_pdf_cached(raw, f.name)
-        else:
-            df_fo, prev = parse_tabular_cached(raw, f.name)
-        previews[f.name] = prev
-        if df_fo is not None and not df_fo.empty:
-            frames.append(df_fo)
-    except Exception as exc:
-        st.warning(f"`{f.name}` প্রসেস করতে সমস্যা হয়েছে: {exc}")
-
-if not frames:
-    st.error("আপলোড করা ফাইল থেকে ডেটা পার্স করা যায়নি।")
-    for fname, prev in previews.items():
-        with st.expander(f"প্রিভিউ: {fname}"):
-            st.text(prev[:2000])
-    st.stop()
-
-df_all = enrich_metrics(pd.concat(frames, ignore_index=True))
-
-# ---------------------------------------------------------------------------
-# Filters
-# ---------------------------------------------------------------------------
-branches = sorted(df_all["Branch"].dropna().unique().tolist())
-f1, f2 = st.columns(2)
-selected_branch = f1.selectbox("শাখা নির্বাচন করুন (Branch)", ["সব শাখা (All Branches)"] + branches)
-df_branch = df_all if selected_branch == "সব শাখা (All Branches)" else df_all[df_all["Branch"] == selected_branch]
-
-staff_names = ["সব স্টাফ (All Staff)"] + sorted(df_branch["Field Officer Name"].dropna().unique().tolist())
-selected_staff_name = f2.selectbox("Field Officer Name নির্বাচন করুন", staff_names)
-
-df_view = df_branch.copy() if selected_staff_name == "সব স্টাফ (All Staff)" else df_branch[df_branch["Field Officer Name"] == selected_staff_name].copy()
-scope_title = f"{selected_branch} — {selected_staff_name}"
 
 # ---------------------------------------------------------------------------
 # 1. Summary Table
 # ---------------------------------------------------------------------------
-mem_prev, mem_curr = df_view["Member_Prev"].sum(), df_view["Member_Curr"].sum()
-sav_prev, sav_curr = df_view["Savings_Prev"].sum(), df_view["Savings_Curr"].sum()
-loan_prev, loan_curr = df_view["Loan_Prev"].sum(), df_view["Loan_Curr"].sum()
-due_prev = df_view["Due_Prev_Total"].sum(min_count=1)
-due_curr = df_view["Total_Due_Curr"].sum(min_count=1)
-due_diff = (due_curr - due_prev) if pd.notna(due_prev) and pd.notna(due_curr) else np.nan
-otr_curr, par_curr = df_view["OTR_Curr"].mean(), df_view["PAR_Curr"].mean()
-
-summary_comp = pd.DataFrame([
-    {"Metric": "Member", "Prev": round(mem_prev, 2), "Curr": round(mem_curr, 2), "Diff": round(mem_curr - mem_prev, 2), "Status": "বৃদ্ধি" if mem_curr >= mem_prev else "হ্রাস"},
-    {"Metric": "Savings", "Prev": round(sav_prev, 2), "Curr": round(sav_curr, 2), "Diff": round(sav_curr - sav_prev, 2), "Status": "বৃদ্ধি" if sav_curr >= sav_prev else "হ্রাস"},
-    {"Metric": "Loan Outstanding", "Prev": round(loan_prev, 2), "Curr": round(loan_curr, 2), "Diff": round(loan_curr - loan_prev, 2), "Status": "বৃদ্ধি" if loan_curr >= loan_prev else "হ্রাস"},
-    {"Metric": "Total Due (Total)", "Prev": round(due_prev, 2) if pd.notna(due_prev) else np.nan, "Curr": round(due_curr, 2) if pd.notna(due_curr) else np.nan, "Diff": round(due_diff, 2) if pd.notna(due_diff) else np.nan, "Status": "বৃদ্ধি (ঝুঁকি)" if pd.notna(due_diff) and due_diff > 0 else "মনিটর করুন"},
-    {"Metric": "OTR Curr (Avg %)", "Prev": 100.00, "Curr": round(otr_curr, 2) if pd.notna(otr_curr) else np.nan, "Diff": round(otr_curr - 100.0, 2) if pd.notna(otr_curr) else np.nan, "Status": "ঘাটতি (vs 100%)" if pd.notna(otr_curr) and otr_curr < 100 else "লক্ষ্য পূরণ"},
-    {"Metric": "PAR Curr (Avg %)", "Prev": np.nan, "Curr": round(par_curr, 2) if pd.notna(par_curr) else np.nan, "Diff": round(par_curr, 2) if pd.notna(par_curr) else np.nan, "Status": "উচ্চ ঝুঁকি" if pd.notna(par_curr) and par_curr > 20 else "নিয়ন্ত্রণে"},
-])
-
 st.markdown(f"### ১. পূর্ববর্তী বনাম বর্তমান মাস তুলনা ({scope_title})")
 st.dataframe(
     style_diff(summary_comp, ["Diff"]),
@@ -722,43 +747,41 @@ st.dataframe(
 )
 
 # ---------------------------------------------------------------------------
-# 2. Staff Breakdown Table
+# 2. Staff Breakdown Table (File upload mode)
 # ---------------------------------------------------------------------------
-st.markdown("### ২. Field Officer Name অনুযায়ী বিস্তারিত তুলনা")
-cols_show = [
-    "Branch", "Field Officer Name",
-    "Member_Prev", "Member_Curr", "Member_Diff",
-    "Savings_Prev", "Savings_Curr", "Savings_Diff", "Savings_Growth_%",
-    "Loan_Prev", "Loan_Curr", "Loan_Diff",
-    "Due_Prev_Total", "Total_Due_Curr", "Due_Diff",
-    "OTR_Curr", "PAR_Curr", "OTR_Gap_pp", "Action_Plan",
-]
-st.dataframe(
-    style_diff(df_view[cols_show], ["Member_Diff", "Savings_Diff", "Savings_Growth_%", "Loan_Diff", "Due_Diff", "OTR_Gap_pp"]),
-    use_container_width=True,
-    column_config={c: st.column_config.NumberColumn(c, format="%.2f") for c in cols_show if c not in {"Branch", "Field Officer Name", "Action_Plan"}},
-)
+if df_view is not None and not df_view.empty:
+    st.markdown("### ২. Field Officer Name অনুযায়ী বিস্তারিত তুলনা")
+    cols_show = [
+        "Branch", "Field Officer Name",
+        "Member_Prev", "Member_Curr", "Member_Diff",
+        "Savings_Prev", "Savings_Curr", "Savings_Diff", "Savings_Growth_%",
+        "Loan_Prev", "Loan_Curr", "Loan_Diff",
+        "Due_Prev_Total", "Total_Due_Curr", "Due_Diff",
+        "OTR_Curr", "PAR_Curr", "OTR_Gap_pp", "Action_Plan",
+    ]
+    st.dataframe(
+        style_diff(df_view[cols_show], ["Member_Diff", "Savings_Diff", "Savings_Growth_%", "Loan_Diff", "Due_Diff", "OTR_Gap_pp"]),
+        use_container_width=True,
+        column_config={c: st.column_config.NumberColumn(c, format="%.2f") for c in cols_show if c not in {"Branch", "Field Officer Name", "Action_Plan"}},
+    )
 
-# ---------------------------------------------------------------------------
-# 3. ML Risk Prediction
-# ---------------------------------------------------------------------------
-st.markdown("### ৩. Scikit-learn — ঝুঁকি পূর্বাভাস")
-feat_cols = ["Member_Curr", "Savings_Curr", "Loan_Curr", "Total_Due_Curr", "OTR_Curr", "PAR_Curr"]
-ml_data = df_branch[feat_cols].dropna()
-if len(ml_data) >= 4:
-    y_reg = (100.0 - ml_data["OTR_Curr"]) + ml_data["PAR_Curr"] * 0.5
-    reg_pipe = Pipeline([("scaler", StandardScaler()), ("model", RandomForestRegressor(n_estimators=100, random_state=42))]).fit(ml_data, y_reg)
-    pred_df = df_branch.loc[ml_data.index, ["Branch", "Field Officer Name", "OTR_Curr", "PAR_Curr", "Action_Plan"]].copy()
-    pred_df["Stress_Index"] = reg_pipe.predict(ml_data).round(2)
-    if selected_staff_name != "সব স্টাফ (All Staff)":
-        pred_df = pred_df[pred_df["Field Officer Name"] == selected_staff_name]
-    st.dataframe(pred_df.sort_values("Stress_Index", ascending=False), use_container_width=True)
+    feat_cols = ["Member_Curr", "Savings_Curr", "Loan_Curr", "Total_Due_Curr", "OTR_Curr", "PAR_Curr"]
+    ml_data = df_branch[feat_cols].dropna()
+    if len(ml_data) >= 4:
+        st.markdown("### ৩. Scikit-learn — ঝুঁকি পূর্বাভাস")
+        y_reg = (100.0 - ml_data["OTR_Curr"]) + ml_data["PAR_Curr"] * 0.5
+        reg_pipe = Pipeline([("scaler", StandardScaler()), ("model", RandomForestRegressor(n_estimators=100, random_state=42))]).fit(ml_data, y_reg)
+        pred_df = df_branch.loc[ml_data.index, ["Branch", "Field Officer Name", "OTR_Curr", "PAR_Curr", "Action_Plan"]].copy()
+        pred_df["Stress_Index"] = reg_pipe.predict(ml_data).round(2)
+        if selected_staff_name != "সব স্টাফ (All Staff)":
+            pred_df = pred_df[pred_df["Field Officer Name"] == selected_staff_name]
+        st.dataframe(pred_df.sort_values("Stress_Index", ascending=False), use_container_width=True)
 
 # ---------------------------------------------------------------------------
 # 4. Summary & Gemini
 # ---------------------------------------------------------------------------
 st.markdown("### ৪. ঘাটতির করণীয় ও ভবিষ্যৎ পরিকল্পনা সামারি")
-st.markdown(build_rule_based_summary(selected_branch, selected_staff_name, df_branch, df_view))
+st.markdown(build_summary_from_comp(summary_comp, scope_title))
 
 api_key = os.getenv("GEMINI_API_KEY", "")
 if st.button("Gemini দিয়ে আরও বিস্তারিত সামারি তৈরি করুন") and HAS_GENAI and api_key:
@@ -766,7 +789,6 @@ if st.button("Gemini দিয়ে আরও বিস্তারিত স�
     prompt = (
         f"স্কোপ: {scope_title}\n"
         f"সামারি:\n{summary_comp.to_csv(index=False)}\n"
-        f"বিস্তারিত:\n{df_view[cols_show].to_csv(index=False)}\n"
         "বাংলায় বুলেট পয়েন্টে পরামর্শ দিন (সংখ্যা ২ ডিজিটে)।"
     )
     st.markdown(client.models.generate_content(model="gemini-2.5-flash", contents=prompt).text)
@@ -777,7 +799,8 @@ if st.button("Gemini দিয়ে আরও বিস্তারিত স�
 out_buf = io.BytesIO()
 with pd.ExcelWriter(out_buf, engine="openpyxl") as writer:
     summary_comp.to_excel(writer, sheet_name="Summary_Comparison", index=False)
-    df_view[cols_show].round(2).to_excel(writer, sheet_name="Staff_Comparison", index=False)
+    if df_view is not None and not df_view.empty:
+        df_view[cols_show].round(2).to_excel(writer, sheet_name="Staff_Comparison", index=False)
 
 st.download_button(
     label="📥 তুলনামূলক রিপোর্ট (Excel) ডাউনলোড করুন",

@@ -141,7 +141,6 @@ def read_tabular_dataframe(file_bytes: bytes, file_name: str) -> pd.DataFrame:
     if name_lower.endswith(".tsv"):
         return pd.read_csv(io.BytesIO(file_bytes), sep="\t")
 
-    # 1. Standard XLSX (ZIP header: PK)
     if file_bytes.startswith(b"PK"):
         try:
             xl = pd.ExcelFile(io.BytesIO(file_bytes), engine="openpyxl")
@@ -150,7 +149,6 @@ def read_tabular_dataframe(file_bytes: bytes, file_name: str) -> pd.DataFrame:
             st.error(f"`{file_name}` (.xlsx) পড়া যায়নি: {exc}")
             return pd.DataFrame()
 
-    # 2. Legacy XLS (OLE2 Compound Document header)
     if file_bytes.startswith(b"\xd0\xcf\x11\xe0"):
         try:
             xl = pd.ExcelFile(io.BytesIO(file_bytes), engine="xlrd")
@@ -158,7 +156,6 @@ def read_tabular_dataframe(file_bytes: bytes, file_name: str) -> pd.DataFrame:
         except Exception as exc:
             st.warning(f"`{file_name}` পুরোনো .xls ফরম্যাটে আছে; fallback চেষ্টা করা হচ্ছে ({exc})।")
 
-    # 3. HTML or SpreadsheetML/XML disguised as .xls
     if head.startswith((b"<html", b"<!doctype html", b"<table", b"<?xml", b"<ss:workbook", b"<workbook")):
         try:
             tables = pd.read_html(io.BytesIO(file_bytes))
@@ -171,7 +168,6 @@ def read_tabular_dataframe(file_bytes: bytes, file_name: str) -> pd.DataFrame:
         except Exception:
             pass
 
-    # 4. Delimited / text fallback with common encodings
     for enc in ("utf-8-sig", "utf-16", "cp1252", "latin1"):
         try:
             text_sample = file_bytes[:4096].decode(enc, errors="ignore")
@@ -236,41 +232,3 @@ def enrich_metrics(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     df["Member_Diff"] = df["Member_Curr"] - df["Member_Prev"]
     df["Savings_Diff"] = df["Savings_Curr"] - df["Savings_Prev"]
-    df["Savings_Growth_%"] = np.where(
-        df["Savings_Prev"] > 0,
-        (df["Savings_Diff"] / df["Savings_Prev"]) * 100,
-        np.nan,
-    )
-    df["Loan_Diff"] = df["Loan_Curr"] - df["Loan_Prev"]
-    df["Loan_Growth_%"] = np.where(
-        df["Loan_Prev"] > 0,
-        (df["Loan_Diff"] / df["Loan_Prev"]) * 100,
-        np.nan,
-    )
-    df["OTR_Gap_pp"] = df["OTR_Curr"] - 100.0
-    df["Action_Plan"] = np.where(
-        (df["OTR_Curr"] < 85) | (df["PAR_Curr"] > 28),
-        "জরুরি মাঠ তদারকি ও বকেয়া আদায় ড্রাইভ",
-        np.where(df["OTR_Curr"] < 92, "সাপ্তাহিক কিস্তি ফলোআপ ও সঞ্চয় পুশ", "স্বাভাবিক / ধরে রাখুন"),
-    )
-    return df
-
-
-def style_diff(df: pd.DataFrame, cols: list[str]):
-    def clr(v):
-        if pd.isna(v):
-            return ""
-        if v > 0:
-            return "background-color: #dcfce7; color: #166534; font-weight: 600;"
-        if v < 0:
-            return "background-color: #fee2e2; color: #991b1b; font-weight: 600;"
-        return ""
-
-    existing = [c for c in cols if c in df.columns]
-    return df.style.map(clr, subset=existing) if existing else df.style
-
-
-# -----------------------------
-# Upload Files
-# -----------------------------
-uploaded_files = st.sidebar.file_uploader(

@@ -231,15 +231,6 @@ def find_col_by_aliases(cols, aliases: list[str]):
     return find_col(cols, aliases)
 
 
-def _row_text_lower(values) -> str:
-    parts = [
-        str(x).strip().lower()
-        for x in values
-        if not _is_missing_scalar(x) and pd.notna(x)
-    ]
-    return " ".join(parts)
-
-
 def _find_header_row_idx(raw_df: pd.DataFrame) -> int:
     targets = (
         {t for aliases in CORE_COLUMN_ALIASES.values() for t in aliases}
@@ -362,51 +353,85 @@ def extract_core_and_due_frames(raw_df: pd.DataFrame, branch_label: str) -> tupl
         return pd.DataFrame(), pd.DataFrame()
 
     header_idx = _find_header_row_idx(raw_df)
-    headers = [
-        f"col_{i}" if _is_missing_scalar(x) or pd.isna(x) or not str(x).strip() else str(x).strip()
-        for i, x in enumerate(raw_df.iloc[header_idx].tolist())
-    ]
+    raw_headers = raw_df.iloc[header_idx].tolist()
+    headers: list[str] = []
+    seen: dict[str, int] = {}
+    for i, x in enumerate(raw_headers):
+        base = (
+            f"col_{i}"
+            if _is_missing_scalar(x) or pd.isna(x) or not str(x).strip()
+            else re.sub(r"\s+", " ", str(x).strip())
+        )
+        cnt = seen.get(base, 0)
+        seen[base] = cnt + 1
+        headers.append(base if cnt == 0 else f"{base}_{cnt}")
+
     df = raw_df.iloc[header_idx + 1 :].copy()
     if df.empty:
         return pd.DataFrame(), pd.DataFrame()
     df.columns = headers
+    df = df.reset_index(drop=True)
+    n_rows = len(df)
+    fallback_branch = str(branch_label)
 
-    def clean_text(aliases):
+    def clean_text(aliases, default: str = "") -> pd.Series:
         col = find_col_by_aliases(df.columns, aliases)
         if col is None:
-            return pd.Series("", index=df.index, dtype="object")
-        return df[col].map(
-            lambda x: "" if _is_missing_scalar(x) or pd.isna(x) else re.sub(r"\.0$", "", str(x).strip())
-        )
+            return pd.Series([default] * n_rows, index=range(n_rows), dtype="object")
+        s = df[col]
+        if isinstance(s, pd.DataFrame):
+            s = s.iloc[:, 0]
+        vals = [
+            default
+            if (_is_missing_scalar(x) or pd.isna(x) or not str(x).strip())
+            else re.sub(r"\.0$", "", str(x).strip())
+            for x in s.tolist()
+        ]
+        return pd.Series(vals, index=range(n_rows), dtype="object")
 
-    def clean_num(aliases):
+    def clean_num(aliases) -> pd.Series:
         col = find_col_by_aliases(df.columns, aliases)
         if col is None:
-            return pd.Series(np.nan, index=df.index, dtype="float64")
-        return df[col].map(to_num)
+            return pd.Series(np.nan, index=range(n_rows), dtype="float64")
+        s = df[col]
+        if isinstance(s, pd.DataFrame):
+            s = s.iloc[:, 0]
+        vals = [to_num(x) for x in s.tolist()]
+        return pd.to_numeric(pd.Series(vals, index=range(n_rows)), errors="coerce").astype("float64")
 
-    branch_col = find_col(df.columns, ["branchname", "branch"])
-    officer_col = find_col(df.columns, ["fieldofficername", "officername", "staffname", "fo", "name"])
+    branch_series = clean_text(["branchname", "branch"], default=fallback_branch)
+    officer_series = clean_text(["fieldofficername", "officername", "staffname", "fo", "name"], default="Unknown")
+    borrower_series = clean_text(CORE_COLUMN_ALIASES["Borrower_No"], default="")
+    loan_no_series = clean_text(CORE_COLUMN_ALIASES["Loan_No"], default="")
+
+    member_bal = clean_num(CORE_COLUMN_ALIASES["Member_Balance"])
+    savings_bal = clean_num(CORE_COLUMN_ALIASES["Savings_Balance"])
+    loan_out = clean_num(CORE_COLUMN_ALIASES["Loan_Outstanding"])
+    otr_ser = clean_num(CORE_COLUMN_ALIASES["OTR"])
+    par_ser = clean_num(CORE_COLUMN_ALIASES["PAR"])
+
+    due_prev = clean_num(DUE_COLUMN_ALIASES["Due_Prev"])
+    due_curr = clean_num(DUE_COLUMN_ALIASES["Due_Curr"])
 
     core_df = pd.DataFrame({
-        "Branch": clean_text(["branchname", "branch"]).replace("", str(branch_label)) if branch_col else str(branch_label),
-        "Field Officer": clean_text(["fieldofficername", "officername", "staffname", "fo", "name"]).replace("", "Unknown") if officer_col else "Unknown",
-        "Borrower No": clean_text(CORE_COLUMN_ALIASES["Borrower_No"]),
-        "Loan No": clean_text(CORE_COLUMN_ALIASES["Loan_No"]),
-        "Member Balance": clean_num(CORE_COLUMN_ALIASES["Member_Balance"]),
-        "Savings Balance": clean_num(CORE_COLUMN_ALIASES["Savings_Balance"]),
-        "Loan Outstanding": clean_num(CORE_COLUMN_ALIASES["Loan_Outstanding"]),
-        "OTR": clean_num(CORE_COLUMN_ALIASES["OTR"]),
-        "PAR": clean_num(CORE_COLUMN_ALIASES["PAR"]),
+        "Branch": branch_series,
+        "Field Officer": officer_series,
+        "Borrower No": borrower_series,
+        "Loan No": loan_no_series,
+        "Member Balance": member_bal,
+        "Savings Balance": savings_bal,
+        "Loan Outstanding": loan_out,
+        "OTR": otr_ser,
+        "PAR": par_ser,
     })
 
     due_df = pd.DataFrame({
-        "Branch": core_df["Branch"],
-        "Field Officer": core_df["Field Officer"],
-        "Borrower No": core_df["Borrower No"],
-        "Loan No": core_df["Loan No"],
-        "Due Prev": clean_num(DUE_COLUMN_ALIASES["Due_Prev"]),
-        "Due Curr": clean_num(DUE_COLUMN_ALIASES["Due_Curr"]),
+        "Branch": branch_series.copy(),
+        "Field Officer": officer_series.copy(),
+        "Borrower No": borrower_series.copy(),
+        "Loan No": loan_no_series.copy(),
+        "Due Prev": due_prev,
+        "Due Curr": due_curr,
     })
     due_df["Due Diff"] = (due_df["Due Curr"] - due_df["Due Prev"]).round(2)
 
@@ -417,7 +442,7 @@ def extract_core_and_due_frames(raw_df: pd.DataFrame, branch_label: str) -> tupl
     )
     due_keep = due_df[["Due Prev", "Due Curr"]].notna().any(axis=1)
 
-    return core_df[core_keep].copy(), due_df[due_keep].copy()
+    return core_df.loc[core_keep].reset_index(drop=True), due_df.loc[due_keep].reset_index(drop=True)
 
 
 @st.cache_data(show_spinner=False)
@@ -434,7 +459,11 @@ def parse_sdi_pdf_cached(file_bytes: bytes, file_name: str) -> tuple[pd.DataFram
         table_frames = []
         for page in pages:
             for tb in page.extract_tables() or []:
-                cleaned = [[re.sub(r"\s+", " ", str(c or "")).strip() for c in r] for r in tb if any(str(c or "").strip() for c in r)]
+                cleaned = [
+                    [re.sub(r"\s+", " ", str(c or "")).strip() for c in r]
+                    for r in tb
+                    if any(str(c or "").strip() for c in r)
+                ]
                 if len(cleaned) >= 2:
                     table_frames.append(pd.DataFrame(cleaned))
 

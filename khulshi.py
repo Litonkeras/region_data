@@ -22,42 +22,6 @@ BRANCH_OPTIONS = [
     "Bahaddarhat Branch",
 ]
 
-DEFAULT_ROWS = [
-    {
-        "FO_Code": "2061",
-        "FO_Name": "Md Asadul Islam",
-        "Member_Prev": 15.00, "Member_Curr": 16.00,
-        "Borrower_Prev": 9.00, "Borrower_Curr": 10.00,
-        "Savings_Prev": 156015.00, "Savings_Curr": 177343.00,
-        "Loan_Prev": 830225.71, "Loan_Curr": 888858.80,
-        "Due_Prev": 0.00, "Due_Curr": 0.00,
-        "OTR_Prev": 100.00, "OTR_Curr": 100.00,
-        "PAR_Prev": 0.00, "PAR_Curr": 0.00,
-    },
-    {
-        "FO_Code": "2171",
-        "FO_Name": "MD ABDUL KADER",
-        "Member_Prev": 147.00, "Member_Curr": 140.00,
-        "Borrower_Prev": 92.00, "Borrower_Curr": 86.00,
-        "Savings_Prev": 1411799.00, "Savings_Curr": 1286220.00,
-        "Loan_Prev": 6146190.84, "Loan_Curr": 5836496.13,
-        "Due_Prev": 191421.70, "Due_Curr": 324128.52,
-        "OTR_Prev": 100.00, "OTR_Curr": 82.18,
-        "PAR_Prev": 0.00, "PAR_Curr": 17.16,
-    },
-    {
-        "FO_Code": "2926",
-        "FO_Name": "MD JUEL RANA",
-        "Member_Prev": 266.00, "Member_Curr": 266.00,
-        "Borrower_Prev": 167.00, "Borrower_Curr": 170.00,
-        "Savings_Prev": 4315236.00, "Savings_Curr": 4510651.00,
-        "Loan_Prev": 768425.04, "Loan_Curr": 1034975.58,
-        "Due_Prev": 768425.04, "Due_Curr": 1034975.58,
-        "OTR_Prev": 100.00, "OTR_Curr": 88.28,
-        "PAR_Prev": 0.00, "PAR_Curr": 13.97,
-    },
-]
-
 NUMERIC_COLS = [
     "Member_Prev", "Member_Curr",
     "Borrower_Prev", "Borrower_Curr",
@@ -69,6 +33,16 @@ NUMERIC_COLS = [
 ]
 
 REQUIRED_COLS = ["FO_Code", "FO_Name"] + NUMERIC_COLS
+
+
+def make_empty_df(rows: int = 3) -> pd.DataFrame:
+    data = []
+    for _ in range(rows):
+        row = {"FO_Code": "", "FO_Name": ""}
+        for col in NUMERIC_COLS:
+            row[col] = np.nan
+        data.append(row)
+    return pd.DataFrame(data, columns=REQUIRED_COLS)
 
 
 def clean_num(val) -> float:
@@ -150,7 +124,7 @@ def map_dataframe_columns(df: pd.DataFrame) -> pd.DataFrame:
 
     return pd.DataFrame({
         "FO_Code": pick(["fo_code", "field officer code", "code"], "", True).astype(str),
-        "FO_Name": pick(["fo_name", "field officer name", "staff", "name"], "Unknown", True).astype(str),
+        "FO_Name": pick(["fo_name", "field officer name", "staff", "name"], "", True).astype(str),
         "Member_Prev": pick(["member_prev", "member prev", "prev member"]).map(clean_num),
         "Member_Curr": pick(["member_curr", "member curr", "member balance"]).map(clean_num),
         "Borrower_Prev": pick(["borrower_prev", "borrower prev", "prev borrower"]).map(clean_num),
@@ -243,24 +217,24 @@ def parse_uploaded_file(uploaded_file) -> tuple[pd.DataFrame, dict]:
     raise ValueError("অসমর্থিত ফাইল ফরম্যাট।")
 
 
-def sanitize_df(df: pd.DataFrame) -> pd.DataFrame:
+def sanitize_df(df: pd.DataFrame, preserve_nan: bool = False) -> pd.DataFrame:
     if df is None or df.empty:
-        d = pd.DataFrame(DEFAULT_ROWS)
-    else:
-        d = df.copy()
+        return make_empty_df(3)
+    d = df.copy()
     for col in REQUIRED_COLS:
         if col not in d.columns:
-            d[col] = 100.00 if col == "OTR_Prev" else (0.00 if col in NUMERIC_COLS else "")
+            d[col] = "" if col in ("FO_Code", "FO_Name") else np.nan
     d = d[REQUIRED_COLS].copy()
     d["FO_Code"] = d["FO_Code"].fillna("").astype(str)
     d["FO_Name"] = d["FO_Name"].fillna("").astype(str)
     for col in NUMERIC_COLS:
-        d[col] = pd.to_numeric(d[col], errors="coerce").fillna(0.00).round(2)
+        s = pd.to_numeric(d[col], errors="coerce")
+        d[col] = s if preserve_nan else s.fillna(0.00).round(2)
     return d.reset_index(drop=True)
 
 
 def compute_comparison(df: pd.DataFrame) -> pd.DataFrame:
-    d = sanitize_df(df)
+    d = sanitize_df(df, preserve_nan=False)
     for metric in ["Member", "Borrower", "Savings", "Loan", "Due"]:
         prev = d[f"{metric}_Prev"]
         curr = d[f"{metric}_Curr"]
@@ -274,7 +248,7 @@ def compute_comparison(df: pd.DataFrame) -> pd.DataFrame:
 def run_ml_suite(comp: pd.DataFrame) -> pd.DataFrame:
     res = comp[["FO_Code", "FO_Name", "OTR_Curr", "PAR_Curr", "Due_Curr", "Loan_Diff", "Savings_Diff"]].copy()
     n = len(res)
-    if n >= 2:
+    if n >= 2 and float(comp[NUMERIC_COLS].to_numpy().sum()) != 0.0:
         feats = res[["OTR_Curr", "PAR_Curr", "Due_Curr", "Loan_Diff", "Savings_Diff"]].values
         X_scaled = StandardScaler().fit_transform(feats)
 
@@ -296,13 +270,16 @@ def run_ml_suite(comp: pd.DataFrame) -> pd.DataFrame:
         model.fit(X_scaled, y_target)
         res["Projected_Next_OTR"] = np.clip(model.predict(X_scaled), 0, 100).round(2)
     else:
-        res["Anomaly_Status"] = "পর্যাপ্ত ডেটা নেই"
-        res["Cluster_Group"] = "Group-1"
-        res["Projected_Next_OTR"] = res["OTR_Curr"].round(2)
+        res["Anomaly_Status"] = "ডেটা নেই"
+        res["Cluster_Group"] = "-"
+        res["Projected_Next_OTR"] = 0.00
     return res
 
 
 def generate_llm_advice(branch_name: str, comp: pd.DataFrame, ml_df: pd.DataFrame) -> str:
+    if float(comp[NUMERIC_COLS].to_numpy().sum()) == 0.0:
+        return "কোনো ফাইল আপলোড করা হয়নি বা সব সেল ফাঁকা আছে। ডেটা আপলোড করুন অথবা ম্যানুয়ালি টাইপ করুন।"
+
     lines = [
         f"- {r['FO_Name']} ({r['FO_Code']}): Mem {r['Member_Diff']:+.2f} ({r['Member_Ach_%']:.2f}%), "
         f"Due {r['Due_Diff']:+.2f} ({r['Due_Ach_%']:.2f}%), OTR {r['OTR_Curr']:.2f} vs {r['OTR_Prev']:.2f}, "
@@ -373,9 +350,7 @@ if "branch_list" not in st.session_state:
 if "selected_branch" not in st.session_state:
     st.session_state.selected_branch = BRANCH_OPTIONS[0]
 if "branch_dfs" not in st.session_state:
-    st.session_state.branch_dfs = {
-        b: sanitize_df(pd.DataFrame(DEFAULT_ROWS)) for b in BRANCH_OPTIONS
-    }
+    st.session_state.branch_dfs = {b: make_empty_df(3) for b in BRANCH_OPTIONS}
 if "branch_ver" not in st.session_state:
     st.session_state.branch_ver = {b: 0 for b in BRANCH_OPTIONS}
 if "last_uploaded_id" not in st.session_state:
@@ -402,14 +377,14 @@ with c_br2:
         nb = new_branch.strip()
         if nb not in st.session_state.branch_list:
             st.session_state.branch_list.append(nb)
-            st.session_state.branch_dfs[nb] = sanitize_df(pd.DataFrame(DEFAULT_ROWS))
+            st.session_state.branch_dfs[nb] = make_empty_df(3)
             st.session_state.branch_ver[nb] = 0
         st.session_state.selected_branch = nb
         st.rerun()
 
 active_branch = st.session_state.selected_branch
 if active_branch not in st.session_state.branch_dfs:
-    st.session_state.branch_dfs[active_branch] = sanitize_df(pd.DataFrame(DEFAULT_ROWS))
+    st.session_state.branch_dfs[active_branch] = make_empty_df(3)
     st.session_state.branch_ver[active_branch] = 0
 
 # --- File Upload ---
@@ -423,7 +398,7 @@ if uploaded is not None:
     if file_id != st.session_state.last_uploaded_id or reload_clicked:
         try:
             parsed_df, meta = parse_uploaded_file(uploaded)
-            clean_parsed = sanitize_df(parsed_df)
+            clean_parsed = sanitize_df(parsed_df, preserve_nan=False)
             target_branch = meta.get("branch") or active_branch
             if target_branch not in st.session_state.branch_list:
                 st.session_state.branch_list.append(target_branch)
@@ -439,96 +414,18 @@ if uploaded is not None:
             st.rerun()
         except Exception as e:
             st.session_state.upload_status = ("error", f"ফাইল পড়তে সমস্যা হয়েছে: {e}")
+else:
+    # ফাইল না থাকলে (বা সরিয়ে নিলে) আগের আপলোড-মেটা ক্লিয়ার রাখুন; ম্যানুয়াল স্টেট ফাঁকা রাখুন
+    if st.session_state.last_uploaded_id is not None:
+        st.session_state.last_uploaded_id = None
+        st.session_state.upload_meta = None
+        st.session_state.upload_status = None
+        st.session_state.branch_dfs[active_branch] = make_empty_df(3)
+        st.session_state.branch_ver[active_branch] = st.session_state.branch_ver.get(active_branch, 0) + 1
+        st.rerun()
 
 if st.session_state.upload_status:
     kind, msg = st.session_state.upload_status
     (st.success if kind == "success" else st.error)(msg)
 
 # --- Initial File Info ---
-if st.session_state.upload_meta:
-    st.subheader("০. আপলোডকৃত ফাইলের প্রাথমিক তথ্য")
-    m = st.session_state.upload_meta
-    mc1, mc2, mc3, mc4 = st.columns(4)
-    mc1.metric("ফাইল", m.get("file_name", "-"))
-    mc2.metric("ফরম্যাট / সাইজ", f"{m.get('format', '-')} ({m.get('size_kb', 0):.2f} KB)")
-    mc3.metric("রিপোর্টিং সময়", m.get("reporting_date") or "-")
-    mc4.metric("মোট FO সারি", f"{m.get('rows', 0):.2f}")
-    st.dataframe(st.session_state.branch_dfs[active_branch].head(5), use_container_width=True)
-
-# --- Manual Editable Grid (Direct Keyboard Typing on Every Cell) ---
-st.subheader(f"১. ম্যানুয়াল এডিটযোগ্য ডেটা — {active_branch}")
-current_df = st.session_state.branch_dfs[active_branch]
-
-column_config = {
-    "FO_Code": st.column_config.TextColumn("FO Code"),
-    "FO_Name": st.column_config.TextColumn("Staff / FO Name"),
-}
-for col in NUMERIC_COLS:
-    column_config[col] = st.column_config.NumberColumn(col, step=0.01, format="%.2f")
-
-editor_key = f"editor_{active_branch}_{st.session_state.branch_ver[active_branch]}"
-
-edited_df = st.data_editor(
-    current_df,
-    num_rows="dynamic",
-    use_container_width=True,
-    column_config=column_config,
-    key=editor_key,
-)
-st.session_state.branch_dfs[active_branch] = edited_df
-
-# --- Comparison & KPIs ---
-comp = compute_comparison(st.session_state.branch_dfs[active_branch])
-
-c1, c2, c3, c4 = st.columns(4)
-for col_ui, metric, label in [
-    (c1, "Member", "সদস্য"),
-    (c2, "Borrower", "ঋণী"),
-    (c3, "Savings", "সঞ্চয়"),
-    (c4, "Loan", "ঋণস্থিতি"),
-]:
-    prev_s, curr_s = comp[f"{metric}_Prev"].sum(), comp[f"{metric}_Curr"].sum()
-    pct = (curr_s / prev_s * 100.00) if prev_s else 0.00
-    col_ui.metric(label, f"{curr_s:,.2f}", f"{curr_s - prev_s:+,.2f} ({pct:.2f}%)")
-
-st.subheader("২. পূর্বের ও বর্তমানের তুলনা, পার্থক্য ও অর্জনের হার")
-display_cols = [
-    "FO_Code", "FO_Name",
-    "Member_Prev", "Member_Curr", "Member_Diff", "Member_Ach_%",
-    "Borrower_Prev", "Borrower_Curr", "Borrower_Diff", "Borrower_Ach_%",
-    "Savings_Prev", "Savings_Curr", "Savings_Diff", "Savings_Ach_%",
-    "Loan_Prev", "Loan_Curr", "Loan_Diff", "Loan_Ach_%",
-    "OTR_Prev", "OTR_Curr", "OTR_Diff",
-    "PAR_Prev", "PAR_Curr", "PAR_Diff",
-]
-num_fmt = {c: "{:.2f}" for c in display_cols if c not in ("FO_Code", "FO_Name")}
-styled = (
-    comp[display_cols]
-    .style.format(num_fmt)
-    .map(color_pos_good, subset=["Member_Diff", "Borrower_Diff", "Savings_Diff", "Loan_Diff", "OTR_Diff"])
-    .map(color_neg_good, subset=["PAR_Diff"])
-)
-st.dataframe(styled, use_container_width=True)
-
-st.subheader("৩. বকেয়ার পূর্বের ও বর্তমানের পার্থক্য ও অর্জনের হার")
-due_cols = ["FO_Code", "FO_Name", "Due_Prev", "Due_Curr", "Due_Diff", "Due_Ach_%"]
-due_fmt = {c: "{:.2f}" for c in due_cols if c not in ("FO_Code", "FO_Name")}
-due_styled = comp[due_cols].style.format(due_fmt).map(color_neg_good, subset=["Due_Diff"])
-st.dataframe(due_styled, use_container_width=True)
-
-st.subheader("৪. ML স্যুট (IsolationForest + LOF + KMeans + Ridge)")
-ml_df = run_ml_suite(comp)
-st.dataframe(
-    ml_df.style.format({
-        "OTR_Curr": "{:.2f}",
-        "PAR_Curr": "{:.2f}",
-        "Due_Curr": "{:.2f}",
-        "Loan_Diff": "{:.2f}",
-        "Savings_Diff": "{:.2f}",
-        "Projected_Next_OTR": "{:.2f}",
-    }),
-    use_container_width=True,
-)
-
-st.subheader("৫. ভবিষ্যৎ করণীয় (LLM / AI পরামর্শ)")
-st.markdown(generate_llm_advice(active_branch, comp, ml_df))

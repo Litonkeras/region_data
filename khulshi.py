@@ -34,35 +34,35 @@ DEFAULT_ROWS = [
     {
         "FO_Code": "2061",
         "FO_Name": "Md Asadul Islam",
-        "Member_Prev": 15.0, "Member_Curr": 16.0,
-        "Borrower_Prev": 9.0, "Borrower_Curr": 10.0,
-        "Savings_Prev": 156015.0, "Savings_Curr": 177343.0,
+        "Member_Prev": 15.00, "Member_Curr": 16.00,
+        "Borrower_Prev": 9.00, "Borrower_Curr": 10.00,
+        "Savings_Prev": 156015.00, "Savings_Curr": 177343.00,
         "Loan_Prev": 830225.71, "Loan_Curr": 888858.80,
-        "Due_Prev": 0.0, "Due_Curr": 0.0,
-        "OTR_Prev": 100.0, "OTR_Curr": 100.0,
-        "PAR_Prev": 0.0, "PAR_Curr": 0.0,
+        "Due_Prev": 0.00, "Due_Curr": 0.00,
+        "OTR_Prev": 100.00, "OTR_Curr": 100.00,
+        "PAR_Prev": 0.00, "PAR_Curr": 0.00,
     },
     {
         "FO_Code": "2171",
         "FO_Name": "MD ABDUL KADER",
-        "Member_Prev": 147.0, "Member_Curr": 140.0,
-        "Borrower_Prev": 92.0, "Borrower_Curr": 86.0,
-        "Savings_Prev": 1411799.0, "Savings_Curr": 1286220.0,
+        "Member_Prev": 147.00, "Member_Curr": 140.00,
+        "Borrower_Prev": 92.00, "Borrower_Curr": 86.00,
+        "Savings_Prev": 1411799.00, "Savings_Curr": 1286220.00,
         "Loan_Prev": 6146190.84, "Loan_Curr": 5836496.13,
         "Due_Prev": 191421.70, "Due_Curr": 324128.52,
-        "OTR_Prev": 100.0, "OTR_Curr": 82.18,
-        "PAR_Prev": 0.0, "PAR_Curr": 17.16,
+        "OTR_Prev": 100.00, "OTR_Curr": 82.18,
+        "PAR_Prev": 0.00, "PAR_Curr": 17.16,
     },
     {
         "FO_Code": "2926",
         "FO_Name": "MD JUEL RANA",
-        "Member_Prev": 266.0, "Member_Curr": 266.0,
-        "Borrower_Prev": 167.0, "Borrower_Curr": 170.0,
-        "Savings_Prev": 4315236.0, "Savings_Curr": 4510651.0,
+        "Member_Prev": 266.00, "Member_Curr": 266.00,
+        "Borrower_Prev": 167.00, "Borrower_Curr": 170.00,
+        "Savings_Prev": 4315236.00, "Savings_Curr": 4510651.00,
         "Loan_Prev": 768425.04, "Loan_Curr": 1034975.58,
         "Due_Prev": 768425.04, "Due_Curr": 1034975.58,
-        "OTR_Prev": 100.0, "OTR_Curr": 88.28,
-        "PAR_Prev": 0.0, "PAR_Curr": 13.97,
+        "OTR_Prev": 100.00, "OTR_Curr": 88.28,
+        "PAR_Prev": 0.00, "PAR_Curr": 13.97,
     },
 ]
 
@@ -81,21 +81,20 @@ REQUIRED_COLS = ["FO_Code", "FO_Name"] + NUMERIC_COLS
 
 def clean_num(val) -> float:
     if val is None or (isinstance(val, float) and np.isnan(val)):
-        return 0.0
+        return 0.00
     s = re.sub(r"[^\d.\-]", "", str(val).strip())
     try:
-        return float(s) if s not in ("", "-", ".", "-.") else 0.0
+        return round(float(s), 2) if s not in ("", "-", ".", "-.") else 0.00
     except ValueError:
-        return 0.0
+        return 0.00
 
 
 def cells_to_record(cells: list[str]) -> dict | None:
     if len(cells) < 10 or not re.fullmatch(r"\d+", cells[0].strip()):
         return None
     if len(cells) >= 28:
-        # SDI Periodical Progress: col 22 = Expired Total Amt (Prev), col 26 = Expired Total Amt (Curr)
-        due_prev = clean_num(cells[22]) if len(cells) > 22 else 0.0
-        due_curr = clean_num(cells[26]) if len(cells) > 26 else 0.0
+        due_prev = clean_num(cells[22]) if len(cells) > 22 else 0.00
+        due_curr = clean_num(cells[26]) if len(cells) > 26 else 0.00
         return {
             "FO_Code": cells[1],
             "FO_Name": cells[2],
@@ -109,10 +108,10 @@ def cells_to_record(cells: list[str]) -> dict | None:
             "Borrower_Curr": clean_num(cells[15]),
             "Due_Prev": due_prev,
             "Due_Curr": due_curr,
-            "OTR_Prev": 100.0,
+            "OTR_Prev": 100.00,
             "OTR_Curr": clean_num(cells[27]),
-            "PAR_Prev": 0.0,
-            "PAR_Curr": clean_num(cells[28]) if len(cells) > 28 else 0.0,
+            "PAR_Prev": 0.00,
+            "PAR_Curr": clean_num(cells[28]) if len(cells) > 28 else 0.00,
         }
     return None
 
@@ -145,7 +144,7 @@ def parse_html_xls(raw: bytes) -> tuple[pd.DataFrame, dict]:
 def map_dataframe_columns(df: pd.DataFrame) -> pd.DataFrame:
     col_map = {c.strip().lower(): c for c in df.columns if isinstance(c, str)}
 
-    def pick(candidates, default=0.0, is_str=False):
+    def pick(candidates, default=0.00, is_str=False):
         for cand in candidates:
             if cand.lower() in col_map:
                 return df[col_map[cand.lower()]]
@@ -164,9 +163,9 @@ def map_dataframe_columns(df: pd.DataFrame) -> pd.DataFrame:
         "Loan_Curr": pick(["loan_curr", "loan curr"]).map(clean_num),
         "Due_Prev": pick(["due_prev", "total due previous", "বকেয়া পূর্ব"]).map(clean_num),
         "Due_Curr": pick(["due_curr", "total due current", "বকেয়া বর্তমান"]).map(clean_num),
-        "OTR_Prev": pick(["otr_prev", "prev otr"], 100.0).map(clean_num),
+        "OTR_Prev": pick(["otr_prev", "prev otr"], 100.00).map(clean_num),
         "OTR_Curr": pick(["otr_curr", "otr", "curr otr"]).map(clean_num),
-        "PAR_Prev": pick(["par_prev", "prev par"], 0.0).map(clean_num),
+        "PAR_Prev": pick(["par_prev", "prev par"], 0.00).map(clean_num),
         "PAR_Curr": pick(["par_curr", "par", "curr par"]).map(clean_num),
     })
 
@@ -220,31 +219,32 @@ def parse_uploaded_file(uploaded_file) -> tuple[pd.DataFrame, dict]:
     raise ValueError("অসমর্থিত ফাইল ফরম্যাট।")
 
 
-def normalize_editor_df(df: pd.DataFrame) -> pd.DataFrame:
+def sanitize_df(df: pd.DataFrame) -> pd.DataFrame:
     if df is None or df.empty:
         d = pd.DataFrame(DEFAULT_ROWS)
     else:
         d = df.copy()
     for col in REQUIRED_COLS:
         if col not in d.columns:
-            d[col] = 100.0 if col == "OTR_Prev" else (0.0 if col in NUMERIC_COLS else "")
+            d[col] = 100.00 if col == "OTR_Prev" else (0.00 if col in NUMERIC_COLS else "")
     d = d[REQUIRED_COLS].copy()
     d["FO_Code"] = d["FO_Code"].fillna("").astype(str)
     d["FO_Name"] = d["FO_Name"].fillna("Unknown").astype(str)
     for col in NUMERIC_COLS:
-        d[col] = pd.to_numeric(d[col], errors="coerce").fillna(0.0).astype(float)
+        d[col] = pd.to_numeric(d[col], errors="coerce").fillna(0.00).round(2)
     return d
 
 
 def compute_comparison(df: pd.DataFrame) -> pd.DataFrame:
-    d = normalize_editor_df(df)
+    d = sanitize_df(df)
     for metric in ["Member", "Borrower", "Savings", "Loan", "Due"]:
         prev = d[f"{metric}_Prev"]
         curr = d[f"{metric}_Curr"]
-        d[f"{metric}_Diff"] = curr - prev
+        d[f"{metric}_Diff"] = (curr - prev).round(2)
         d[f"{metric}_Ach_%"] = np.where(prev != 0, (curr / prev) * 100.0, np.nan)
-    d["OTR_Diff"] = d["OTR_Curr"] - d["OTR_Prev"]
-    d["PAR_Diff"] = d["PAR_Curr"] - d["PAR_Prev"]
+        d[f"{metric}_Ach_%"] = np.round(d[f"{metric}_Ach_%"], 2)
+    d["OTR_Diff"] = (d["OTR_Curr"] - d["OTR_Prev"]).round(2)
+    d["PAR_Diff"] = (d["PAR_Curr"] - d["PAR_Prev"]).round(2)
     return d
 
 
@@ -258,15 +258,13 @@ def run_ml_suite(comp: pd.DataFrame) -> pd.DataFrame:
         iso = IsolationForest(contamination="auto", random_state=42)
         iso_flag = iso.fit_predict(X_scaled)
 
-        lof_neighbors = min(n - 1, 5)
-        lof = LocalOutlierFactor(n_neighbors=lof_neighbors)
+        lof = LocalOutlierFactor(n_neighbors=min(n - 1, 5))
         lof_flag = lof.fit_predict(X_scaled)
 
         risk_votes = (iso_flag == -1).astype(int) + (lof_flag == -1).astype(int)
         res["Anomaly_Status"] = np.where(risk_votes >= 1, "ঝুঁকিপূর্ণ/ব্যতিক্রম", "স্বাভাবিক")
 
-        k = min(3, n)
-        km = KMeans(n_clusters=k, n_init=10, random_state=42)
+        km = KMeans(n_clusters=min(3, n), n_init=10, random_state=42)
         labels = km.fit_predict(X_scaled)
         res["Cluster_Group"] = [f"Group-{i + 1}" for i in labels]
 
@@ -277,14 +275,14 @@ def run_ml_suite(comp: pd.DataFrame) -> pd.DataFrame:
     else:
         res["Anomaly_Status"] = "পর্যাপ্ত ডেটা নেই"
         res["Cluster_Group"] = "Group-1"
-        res["Projected_Next_OTR"] = res["OTR_Curr"]
+        res["Projected_Next_OTR"] = res["OTR_Curr"].round(2)
     return res
 
 
 def generate_llm_advice(branch_name: str, comp: pd.DataFrame, ml_df: pd.DataFrame) -> str:
     lines = [
-        f"- {r['FO_Name']} ({r['FO_Code']}): Mem {r['Member_Diff']:+.0f} ({r['Member_Ach_%']:.1f}%), "
-        f"Due {r['Due_Diff']:+,.0f} ({r['Due_Ach_%']:.1f}%), OTR {r['OTR_Curr']:.2f} vs {r['OTR_Prev']:.2f}, "
+        f"- {r['FO_Name']} ({r['FO_Code']}): Mem {r['Member_Diff']:+.2f} ({r['Member_Ach_%']:.2f}%), "
+        f"Due {r['Due_Diff']:+.2f} ({r['Due_Ach_%']:.2f}%), OTR {r['OTR_Curr']:.2f} vs {r['OTR_Prev']:.2f}, "
         f"PAR {r['PAR_Curr']:.2f} vs {r['PAR_Prev']:.2f}"
         for _, r in comp.iterrows()
     ]
@@ -314,12 +312,12 @@ def generate_llm_advice(branch_name: str, comp: pd.DataFrame, ml_df: pd.DataFram
         status = ml_df.loc[ml_df["FO_Code"] == r["FO_Code"], "Anomaly_Status"].values[0]
         if r["PAR_Curr"] >= 10 or r["OTR_Diff"] < -10 or status != "স্বাভাবিক":
             out.append(
-                f"* **{r['FO_Name']}**: OTR ব্যবধান `{r['OTR_Diff']:+.2f}`, PAR `{r['PAR_Curr']:.2f}%`, বকেয়া পরিবর্তন `{r['Due_Diff']:+,.2f}` — "
+                f"* **{r['FO_Name']}**: OTR ব্যবধান `{r['OTR_Diff']:+.2f}`, PAR `{r['PAR_Curr']:.2f}%`, বকেয়া পরিবর্তন `{r['Due_Diff']:+.2f}` — "
                 f"ওভারডিউ ভিজিট, কিস্তি আদায় ও ক্লাস্টার-ভিত্তিক মনিটরিং জোরদার করুন।"
             )
         elif r["Due_Diff"] > 0:
             out.append(
-                f"* **{r['FO_Name']}**: বকেয়া বেড়েছে `{r['Due_Diff']:+,.2f}` — বকেয়া কমানোর সাপ্তাহিক টার্গেট নির্ধারণ করুন।"
+                f"* **{r['FO_Name']}**: বকেয়া বেড়েছে `{r['Due_Diff']:+.2f}` — বকেয়া কমানোর সাপ্তাহিক টার্গেট নির্ধারণ করুন।"
             )
         else:
             out.append(
@@ -348,8 +346,8 @@ def color_neg_good(val):
 
 # --- Session State Init ---
 for key, val in {
-    "data_version": 0,
-    "editor_df": normalize_editor_df(pd.DataFrame(DEFAULT_ROWS)),
+    "editor_key_id": 0,
+    "editor_df": sanitize_df(pd.DataFrame(DEFAULT_ROWS)),
     "branch_list": list(BRANCH_OPTIONS),
     "selected_branch": BRANCH_OPTIONS[0],
     "staff_list": list(DEFAULT_STAFF_OPTIONS),
@@ -391,7 +389,7 @@ if uploaded is not None:
     if file_id != st.session_state.last_uploaded_id or reload_clicked:
         try:
             parsed_df, meta = parse_uploaded_file(uploaded)
-            st.session_state.editor_df = normalize_editor_df(parsed_df)
+            st.session_state.editor_df = sanitize_df(parsed_df)
             for name_val in st.session_state.editor_df["FO_Name"].unique():
                 if name_val and name_val not in st.session_state.staff_list:
                     st.session_state.staff_list.append(name_val)
@@ -403,7 +401,7 @@ if uploaded is not None:
             meta["rows"] = len(st.session_state.editor_df)
             st.session_state.upload_meta = meta
             st.session_state.last_uploaded_id = file_id
-            st.session_state.data_version += 1
+            st.session_state.editor_key_id += 1
             st.session_state.upload_status = ("success", f"`{uploaded.name}` থেকে {len(st.session_state.editor_df)}টি সারি লোড হয়েছে।")
             st.rerun()
         except Exception as e:
@@ -419,9 +417,9 @@ if st.session_state.upload_meta:
     m = st.session_state.upload_meta
     mc1, mc2, mc3, mc4 = st.columns(4)
     mc1.metric("ফাইল", m.get("file_name", "-"))
-    mc2.metric("ফরম্যাট / সাইজ", f"{m.get('format', '-')} ({m.get('size_kb', 0)} KB)")
+    mc2.metric("ফরম্যাট / সাইজ", f"{m.get('format', '-')} ({m.get('size_kb', 0):.2f} KB)")
     mc3.metric("রিপোর্টিং সময়", m.get("reporting_date") or "-")
-    mc4.metric("মোট FO সারি", m.get("rows", 0))
+    mc4.metric("মোট FO সারি", f"{m.get('rows', 0):.2f}")
     st.dataframe(st.session_state.editor_df.head(5), use_container_width=True)
 
 # --- Staff Dropdown Management ---
@@ -431,10 +429,9 @@ with st.expander("স্টাফ/FO ড্রপডাউন লিস্টে
         ns = new_staff.strip()
         if ns not in st.session_state.staff_list:
             st.session_state.staff_list.append(ns)
-            st.session_state.data_version += 1
             st.rerun()
 
-# --- Manual Editable Grid (OTR_Prev & PAR_Prev editable!) ---
+# --- Manual Editable Grid ---
 st.subheader(f"১. ম্যানুয়াল এডিটযোগ্য ডেটা — {st.session_state.selected_branch}")
 staff_options = sorted(
     set(st.session_state.staff_list) | set(st.session_state.editor_df["FO_Name"].dropna().astype(str))
@@ -447,14 +444,39 @@ column_config = {
 for col in NUMERIC_COLS:
     column_config[col] = st.column_config.NumberColumn(col, step=0.01, format="%.2f")
 
+editor_key = f"main_editor_{st.session_state.editor_key_id}"
+
+def _sync_editor():
+    state_val = st.session_state.get(editor_key)
+    if isinstance(state_val, dict):
+        base = st.session_state.editor_df.copy()
+        for row_idx, changes in state_val.get("edited_rows", {}).items():
+            idx = int(row_idx)
+            if idx in base.index:
+                for col, val in changes.items():
+                    if col in NUMERIC_COLS:
+                        base.loc[idx, col] = clean_num(val)
+                    else:
+                        base.loc[idx, col] = "" if val is None else str(val)
+        for new_row in state_val.get("added_rows", []):
+            row_dict = {c: (100.00 if c == "OTR_Prev" else (0.00 if c in NUMERIC_COLS else "")) for c in REQUIRED_COLS}
+            for col, val in new_row.items():
+                row_dict[col] = clean_num(val) if col in NUMERIC_COLS else ("" if val is None else str(val))
+            base = pd.concat([base, pd.DataFrame([row_dict])], ignore_index=True)
+        deleted = state_val.get("deleted_rows", [])
+        if deleted:
+            base = base.drop(index=[int(i) for i in deleted if int(i) in base.index]).reset_index(drop=True)
+        st.session_state.editor_df = base
+
 edited_df = st.data_editor(
     st.session_state.editor_df,
     num_rows="dynamic",
     use_container_width=True,
     column_config=column_config,
-    key=f"editor_{st.session_state.data_version}",
+    key=editor_key,
+    on_change=_sync_editor,
 )
-st.session_state.editor_df = normalize_editor_df(edited_df)
+st.session_state.editor_df = edited_df
 
 # --- Comparison & KPIs ---
 comp = compute_comparison(st.session_state.editor_df)
@@ -467,8 +489,8 @@ for col_ui, metric, label in [
     (c4, "Loan", "ঋণস্থিতি"),
 ]:
     prev_s, curr_s = comp[f"{metric}_Prev"].sum(), comp[f"{metric}_Curr"].sum()
-    pct = (curr_s / prev_s * 100) if prev_s else 0.0
-    col_ui.metric(label, f"{curr_s:,.2f}" if metric in ("Savings", "Loan") else f"{curr_s:,.0f}", f"{curr_s - prev_s:+,.2f} ({pct:.2f}%)")
+    pct = (curr_s / prev_s * 100.00) if prev_s else 0.00
+    col_ui.metric(label, f"{curr_s:,.2f}", f"{curr_s - prev_s:+,.2f} ({pct:.2f}%)")
 
 st.subheader("২. পূর্বের ও বর্তমানের তুলনা, পার্থক্য ও অর্জনের হার")
 display_cols = [
@@ -480,21 +502,24 @@ display_cols = [
     "OTR_Prev", "OTR_Curr", "OTR_Diff",
     "PAR_Prev", "PAR_Curr", "PAR_Diff",
 ]
+num_fmt = {c: "{:.2f}" for c in display_cols if c not in ("FO_Code", "FO_Name")}
 styled = (
     comp[display_cols]
-    .style.map(color_pos_good, subset=["Member_Diff", "Borrower_Diff", "Savings_Diff", "Loan_Diff", "OTR_Diff"])
+    .style.format(num_fmt)
+    .map(color_pos_good, subset=["Member_Diff", "Borrower_Diff", "Savings_Diff", "Loan_Diff", "OTR_Diff"])
     .map(color_neg_good, subset=["PAR_Diff"])
 )
 st.dataframe(styled, use_container_width=True)
 
 st.subheader("৩. বকেয়ার পূর্বের ও বর্তমানের পার্থক্য ও অর্জনের হার")
 due_cols = ["FO_Code", "FO_Name", "Due_Prev", "Due_Curr", "Due_Diff", "Due_Ach_%"]
-due_styled = comp[due_cols].style.map(color_neg_good, subset=["Due_Diff"])
+due_fmt = {c: "{:.2f}" for c in due_cols if c not in ("FO_Code", "FO_Name")}
+due_styled = comp[due_cols].style.format(due_fmt).map(color_neg_good, subset=["Due_Diff"])
 st.dataframe(due_styled, use_container_width=True)
 
 st.subheader("৪. ML স্যুট (IsolationForest + LOF + KMeans + Ridge)")
 ml_df = run_ml_suite(comp)
-st.dataframe(ml_df, use_container_width=True)
+st.dataframe(ml_df.style.format({"OTR_Curr": "{:.2f}", "PAR_Curr": "{:.2f}", "Due_Curr": "{:.2f}", "Loan_Diff": "{:.2f}", "Savings_Diff": "{:.2f}", "Projected_Next_OTR": "{:.2f}"}), use_container_width=True)
 
 st.subheader("৫. ভবিষ্যৎ করণীয় (LLM / AI পরামর্শ)")
 st.markdown(generate_llm_advice(st.session_state.selected_branch, comp, ml_df))

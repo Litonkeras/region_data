@@ -1,6 +1,7 @@
 import io
 import os
 import re
+from html.parser import HTMLParser
 import numpy as np
 import pandas as pd
 import pdfplumber
@@ -24,6 +25,76 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 st.title("📊 SDI শাখা ও স্টাফভিত্তিক পূর্ববর্তী বনাম বর্তমান মাস তুলনা")
+
+
+# ---------------------------------------------------------------------------
+# Stdlib HTML Table Parser (No lxml required)
+# ---------------------------------------------------------------------------
+class _HTMLTableParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.tables: list[list[list[str]]] = []
+        self._in_table = False
+        self._in_row = False
+        self._in_cell = False
+        self._cur_table: list[list[str]] = []
+        self._cur_row: list[str] = []
+        self._cur_cell: list[str] = []
+        self._header_texts: list[str] = []
+        self._in_header_div = False
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        attrs_dict = dict(attrs)
+        if t == "div" and "report-header" in str(attrs_dict.get("class", "")):
+            self._in_header_div = True
+        if t == "table":
+            self._in_table = True
+            self._cur_table = []
+        elif self._in_table and t == "tr":
+            self._in_row = True
+            self._cur_row = []
+        elif self._in_row and t in ("td", "th"):
+            self._in_cell = True
+            self._cur_cell = []
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t == "div" and self._in_header_div:
+            self._in_header_div = False
+        if self._in_cell and t in ("td", "th"):
+            txt = re.sub(r"\s+", " ", "".join(self._cur_cell)).strip()
+            self._cur_row.append(txt)
+            self._in_cell = False
+        elif self._in_row and t == "tr":
+            if any(c != "" for c in self._cur_row):
+                self._cur_table.append(self._cur_row)
+            self._in_row = False
+        elif self._in_table and t == "table":
+            if self._cur_table:
+                self.tables.append(self._cur_table)
+            self._in_table = False
+            self._cur_table = []
+
+    def handle_data(self, data):
+        if self._in_cell:
+            self._cur_cell.append(data)
+        elif self._in_header_div:
+            s = data.strip()
+            if s:
+                self._header_texts.append(s)
+
+
+def _parse_html_tables_stdlib(html_text: str) -> tuple[list[pd.DataFrame], str]:
+    parser = _HTMLTableParser()
+    parser.feed(html_text)
+    dfs: list[pd.DataFrame] = []
+    for tbl in parser.tables:
+        max_len = max(len(r) for r in tbl)
+        padded = [r + [""] * (max_len - len(r)) for r in tbl]
+        dfs.append(pd.DataFrame(padded))
+    header_info = " | ".join(parser._header_texts[:8])
+    return dfs, header_info
 
 
 # ---------------------------------------------------------------------------
@@ -136,7 +207,7 @@ def _detect_due_total_cols(df: pd.DataFrame) -> tuple[int, int]:
 
 
 # ---------------------------------------------------------------------------
-# Universal Tabular / XLS Reader
+# Universal Tabular / XLS / HTML Reader
 # ---------------------------------------------------------------------------
 def _read_any_tabular_sheets(file_bytes: bytes, file_name: str) -> tuple[list[tuple[str, pd.DataFrame]], list[str]]:
     name_lower = file_name.lower()
@@ -164,19 +235,7 @@ def _read_any_tabular_sheets(file_bytes: bytes, file_name: str) -> tuple[list[tu
         except Exception as exc:
             notes.append(f"xlrd error: {exc}")
 
-    # 3. CSV / TSV explicit
-    if name_lower.endswith(".csv"):
-        try:
-            return [(base_name, pd.read_csv(io.BytesIO(file_bytes), header=None))], notes
-        except Exception as exc:
-            notes.append(f"csv error: {exc}")
-    if name_lower.endswith(".tsv"):
-        try:
-            return [(base_name, pd.read_csv(io.BytesIO(file_bytes), sep="\t", header=None))], notes
-        except Exception as exc:
-            notes.append(f"tsv error: {exc}")
-
-    # 4. HTML / XML / MHTML disguised as .xls (including UTF-16 / BOM)
+    # 3. HTML / XML disguised as .xls (stdlib parser, no lxml needed)
     decoded_variants = []
     for enc in ("utf-8-sig", "utf-16", "utf-16le", "utf-16be", "cp1252", "latin1"):
         try:
@@ -187,39 +246,40 @@ def _read_any_tabular_sheets(file_bytes: bytes, file_name: str) -> tuple[list[tu
             continue
 
     for enc, txt in decoded_variants:
-        low_txt = txt[:2000].lower()
-        if "<html" in low_txt or "<table" in low_txt or "<!doctype" in low_txt:
-            try:
-                tables = pd.read_html(io.StringIO(txt))
-                if tables:
-                    for idx, tb in enumerate(tables):
-                        if not tb.empty:
-                            sheets.append((f"{base_name} [HTML#{idx+1}]", tb))
-                    return sheets, notes
-            except Exception as exc:
-                notes.append(f"read_html({enc}) error: {exc}")
+        low_txt = txt[:4000].lower()
+        if any(tok in low_txt for tok in ("<html", "<table", "<!doctype", "scroll-report", "<tr", "<td")):
+            dfs, hdr_info = _parse_html_tables_stdlib(txt)
+            if dfs:
+                if hdr_info:
+                    notes.append(f"HTML Header: {hdr_info}")
+                for idx, tb in enumerate(dfs):
+                    if not tb.empty:
+                        sheets.append((f"{base_name} [HTML#{idx+1}]", tb))
+                return sheets, notes
 
-    for enc, txt in decoded_variants:
-        if "<?xml" in txt[:500].lower() or "<workbook" in txt[:500].lower():
-            try:
-                tb = pd.read_xml(io.StringIO(txt))
-                if not tb.empty:
-                    return [(f"{base_name} [XML]", tb)], notes
-            except Exception as exc:
-                notes.append(f"read_xml({enc}) error: {exc}")
+    # 4. CSV / TSV explicit
+    if name_lower.endswith(".csv"):
+        try:
+            return [(base_name, pd.read_csv(io.BytesIO(file_bytes), header=None, on_bad_lines="skip"))], notes
+        except Exception as exc:
+            notes.append(f"csv error: {exc}")
+    if name_lower.endswith(".tsv"):
+        try:
+            return [(base_name, pd.read_csv(io.BytesIO(file_bytes), sep="\t", header=None, on_bad_lines="skip"))], notes
+        except Exception as exc:
+            notes.append(f"tsv error: {exc}")
 
-    # 5. Delimited text fallback (tab/comma/semicolon)
+    # 5. Delimited text fallback
     for enc, txt in decoded_variants:
         sample = txt[:4096]
         if any(sep in sample for sep in ("\t", ",", ";", "|")):
             try:
-                tb = pd.read_csv(io.StringIO(txt), sep=None, engine="python", header=None)
+                tb = pd.read_csv(io.StringIO(txt), sep=None, engine="python", header=None, on_bad_lines="skip")
                 if tb.shape[1] >= 2:
                     return [(f"{base_name} [{enc}]", tb)], notes
             except Exception as exc:
                 notes.append(f"csv_auto({enc}) error: {exc}")
 
-    # 6. Diagnostic snippet if still unreadable
     hex_head = file_bytes[:32].hex(" ")
     ascii_head = re.sub(r"[^\x20-\x7e]", ".", file_bytes[:120].decode("latin1", errors="replace"))
     notes.append(f"size={len(file_bytes)} bytes | hex={hex_head} | head={ascii_head}")

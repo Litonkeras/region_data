@@ -136,6 +136,97 @@ def _detect_due_total_cols(df: pd.DataFrame) -> tuple[int, int]:
 
 
 # ---------------------------------------------------------------------------
+# Universal Tabular / XLS Reader
+# ---------------------------------------------------------------------------
+def _read_any_tabular_sheets(file_bytes: bytes, file_name: str) -> tuple[list[tuple[str, pd.DataFrame]], list[str]]:
+    name_lower = file_name.lower()
+    base_name = file_name.rsplit(".", 1)[0]
+    sheets: list[tuple[str, pd.DataFrame]] = []
+    notes: list[str] = []
+
+    # 1. XLSX / ZIP
+    if file_bytes.startswith(b"PK"):
+        try:
+            xl = pd.ExcelFile(io.BytesIO(file_bytes), engine="openpyxl")
+            for sh in xl.sheet_names:
+                sheets.append((f"{base_name} [{sh}]", xl.parse(sh, header=None)))
+            return sheets, notes
+        except Exception as exc:
+            notes.append(f"openpyxl error: {exc}")
+
+    # 2. Legacy OLE2 XLS
+    if file_bytes.startswith(b"\xd0\xcf\x11\xe0"):
+        try:
+            xl = pd.ExcelFile(io.BytesIO(file_bytes), engine="xlrd")
+            for sh in xl.sheet_names:
+                sheets.append((f"{base_name} [{sh}]", xl.parse(sh, header=None)))
+            return sheets, notes
+        except Exception as exc:
+            notes.append(f"xlrd error: {exc}")
+
+    # 3. CSV / TSV explicit
+    if name_lower.endswith(".csv"):
+        try:
+            return [(base_name, pd.read_csv(io.BytesIO(file_bytes), header=None))], notes
+        except Exception as exc:
+            notes.append(f"csv error: {exc}")
+    if name_lower.endswith(".tsv"):
+        try:
+            return [(base_name, pd.read_csv(io.BytesIO(file_bytes), sep="\t", header=None))], notes
+        except Exception as exc:
+            notes.append(f"tsv error: {exc}")
+
+    # 4. HTML / XML / MHTML disguised as .xls (including UTF-16 / BOM)
+    decoded_variants = []
+    for enc in ("utf-8-sig", "utf-16", "utf-16le", "utf-16be", "cp1252", "latin1"):
+        try:
+            txt = file_bytes.decode(enc, errors="ignore")
+            if txt.strip():
+                decoded_variants.append((enc, txt))
+        except Exception:
+            continue
+
+    for enc, txt in decoded_variants:
+        low_txt = txt[:2000].lower()
+        if "<html" in low_txt or "<table" in low_txt or "<!doctype" in low_txt:
+            try:
+                tables = pd.read_html(io.StringIO(txt))
+                if tables:
+                    for idx, tb in enumerate(tables):
+                        if not tb.empty:
+                            sheets.append((f"{base_name} [HTML#{idx+1}]", tb))
+                    return sheets, notes
+            except Exception as exc:
+                notes.append(f"read_html({enc}) error: {exc}")
+
+    for enc, txt in decoded_variants:
+        if "<?xml" in txt[:500].lower() or "<workbook" in txt[:500].lower():
+            try:
+                tb = pd.read_xml(io.StringIO(txt))
+                if not tb.empty:
+                    return [(f"{base_name} [XML]", tb)], notes
+            except Exception as exc:
+                notes.append(f"read_xml({enc}) error: {exc}")
+
+    # 5. Delimited text fallback (tab/comma/semicolon)
+    for enc, txt in decoded_variants:
+        sample = txt[:4096]
+        if any(sep in sample for sep in ("\t", ",", ";", "|")):
+            try:
+                tb = pd.read_csv(io.StringIO(txt), sep=None, engine="python", header=None)
+                if tb.shape[1] >= 2:
+                    return [(f"{base_name} [{enc}]", tb)], notes
+            except Exception as exc:
+                notes.append(f"csv_auto({enc}) error: {exc}")
+
+    # 6. Diagnostic snippet if still unreadable
+    hex_head = file_bytes[:32].hex(" ")
+    ascii_head = re.sub(r"[^\x20-\x7e]", ".", file_bytes[:120].decode("latin1", errors="replace"))
+    notes.append(f"size={len(file_bytes)} bytes | hex={hex_head} | head={ascii_head}")
+    return sheets, notes
+
+
+# ---------------------------------------------------------------------------
 # Sheet Extractors & Parsers (Cached)
 # ---------------------------------------------------------------------------
 def _extract_matrix_from_sheet(raw_df: pd.DataFrame, branch_label: str) -> pd.DataFrame:
@@ -309,50 +400,15 @@ def parse_sdi_pdf_cached(file_bytes: bytes, file_name: str) -> tuple[pd.DataFram
 
 @st.cache_data(show_spinner=False)
 def parse_tabular_cached(file_bytes: bytes, file_name: str) -> tuple[pd.DataFrame, str]:
-    name_lower = file_name.lower()
-    base_name = file_name.rsplit(".", 1)[0]
-    sheets: list[tuple[str, pd.DataFrame]] = []
-
-    if file_bytes.startswith(b"PK"):
-        xl = pd.ExcelFile(io.BytesIO(file_bytes), engine="openpyxl")
-        for sh in xl.sheet_names:
-            sheets.append((f"{base_name} [{sh}]", xl.parse(sh, header=None)))
-    elif file_bytes.startswith(b"\xd0\xcf\x11\xe0"):
-        try:
-            xl = pd.ExcelFile(io.BytesIO(file_bytes), engine="xlrd")
-            for sh in xl.sheet_names:
-                sheets.append((f"{base_name} [{sh}]", xl.parse(sh, header=None)))
-        except Exception:
-            pass
-    elif name_lower.endswith(".csv"):
-        sheets.append((base_name, pd.read_csv(io.BytesIO(file_bytes), header=None)))
-    elif name_lower.endswith(".tsv"):
-        sheets.append((base_name, pd.read_csv(io.BytesIO(file_bytes), sep="\t", header=None)))
-    else:
-        head = file_bytes[:512].lstrip()
-        if head.startswith((b"<html", b"<!doctype html", b"<table", b"<?xml", b"<ss:workbook", b"<workbook")):
-            try:
-                tables = pd.read_html(io.BytesIO(file_bytes))
-                if tables:
-                    sheets.append((base_name, tables[0]))
-            except Exception:
-                pass
-        if not sheets:
-            for enc in ("utf-8-sig", "utf-16", "cp1252", "latin1"):
-                try:
-                    sample = file_bytes[:4096].decode(enc, errors="ignore")
-                    if "\t" in sample or "," in sample or ";" in sample:
-                        sheets.append((base_name, pd.read_csv(io.BytesIO(file_bytes), sep=None, engine="python", encoding=enc, header=None)))
-                        break
-                except Exception:
-                    continue
-
+    sheets, notes = _read_any_tabular_sheets(file_bytes, file_name)
     if not sheets:
-        return pd.DataFrame(), "Sheet/Table read failed"
+        return pd.DataFrame(), "Sheet/Table read failed\n" + "\n".join(notes)
 
     preview_lines = [f"Sheets: {[s[0] for s in sheets]}", sheets[0][1].head(5).to_string()]
-    collected = []
+    if notes:
+        preview_lines.append("Notes: " + " | ".join(notes))
 
+    collected = []
     for label, raw_df in sheets:
         if raw_df is None or raw_df.empty:
             continue

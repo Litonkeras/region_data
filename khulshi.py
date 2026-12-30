@@ -15,8 +15,8 @@ st.set_page_config(page_title="Khulshi Periodical Progress Dashboard", layout="w
 
 BRANCH_OPTIONS = [
     "Shantir Hat (120)",
-    "Khulshi Branch",
     "Agrabad Branch",
+    "Khulshi Branch",
     "Pahartali Branch",
     "Halishahar Branch",
     "Bahaddarhat Branch",
@@ -191,7 +191,6 @@ def parse_uploaded_file(uploaded_file) -> tuple[pd.DataFrame, dict]:
     raw = uploaded_file.getvalue()
     meta = {"file_name": uploaded_file.name, "size_kb": round(len(raw) / 1024, 2), "format": name.split(".")[-1].upper()}
 
-    # 1) HTML-disguised .xls / .html
     if name.endswith((".html", ".htm")) or (name.endswith(".xls") and is_html_content(raw)):
         df, h_meta = parse_html_xls(raw)
         meta.update(h_meta)
@@ -199,7 +198,6 @@ def parse_uploaded_file(uploaded_file) -> tuple[pd.DataFrame, dict]:
             return df, meta
         raise ValueError("HTML/XLS ফাইলে ফিল্ড অফিসারের সারি পাওয়া যায়নি।")
 
-    # 2) CSV
     if name.endswith(".csv"):
         df = pd.read_csv(io.BytesIO(raw))
         meta["sheets"] = ["CSV"]
@@ -208,7 +206,6 @@ def parse_uploaded_file(uploaded_file) -> tuple[pd.DataFrame, dict]:
             return mapped, meta
         raise ValueError("CSV ফাইলে ডেটা পাওয়া যায়নি।")
 
-    # 3) Real Excel (.xlsx / .xls) with named + positional fallback
     if name.endswith((".xlsx", ".xls")):
         engine = "openpyxl" if name.endswith(".xlsx") else "xlrd"
         xls = pd.ExcelFile(io.BytesIO(raw), engine=engine)
@@ -227,14 +224,12 @@ def parse_uploaded_file(uploaded_file) -> tuple[pd.DataFrame, dict]:
                 meta["active_sheet"] = sheet
                 return pos_df, meta
 
-        # Last-resort: return first non-empty sheet mapped with defaults so user can edit
         first_df = pd.read_excel(xls, sheet_name=xls.sheet_names[0])
         if not first_df.empty:
             meta["active_sheet"] = xls.sheet_names[0]
             return map_dataframe_columns(first_df), meta
         raise ValueError("Excel শিটে মানানসই ডেটা কলাম পাওয়া যায়নি।")
 
-    # 4) PDF
     if name.endswith(".pdf"):
         import pdfplumber
         records = []
@@ -266,7 +261,7 @@ def sanitize_df(df: pd.DataFrame) -> pd.DataFrame:
     d["FO_Name"] = d["FO_Name"].fillna("Unknown").astype(str)
     for col in NUMERIC_COLS:
         d[col] = pd.to_numeric(d[col], errors="coerce").fillna(0.00).round(2)
-    return d
+    return d.reset_index(drop=True)
 
 
 def compute_comparison(df: pd.DataFrame) -> pd.DataFrame:
@@ -275,8 +270,7 @@ def compute_comparison(df: pd.DataFrame) -> pd.DataFrame:
         prev = d[f"{metric}_Prev"]
         curr = d[f"{metric}_Curr"]
         d[f"{metric}_Diff"] = (curr - prev).round(2)
-        d[f"{metric}_Ach_%"] = np.where(prev != 0, (curr / prev) * 100.0, np.nan)
-        d[f"{metric}_Ach_%"] = np.round(d[f"{metric}_Ach_%"], 2)
+        d[f"{metric}_Ach_%"] = np.round(np.where(prev != 0, (curr / prev) * 100.0, np.nan), 2)
     d["OTR_Diff"] = (d["OTR_Curr"] - d["OTR_Prev"]).round(2)
     d["PAR_Diff"] = (d["PAR_Curr"] - d["PAR_Prev"]).round(2)
     return d
@@ -379,18 +373,24 @@ def color_neg_good(val):
 
 
 # --- Session State Init ---
-for key, val in {
-    "editor_key_id": 0,
-    "editor_df": sanitize_df(pd.DataFrame(DEFAULT_ROWS)),
-    "branch_list": list(BRANCH_OPTIONS),
-    "selected_branch": BRANCH_OPTIONS[0],
-    "staff_list": list(DEFAULT_STAFF_OPTIONS),
-    "last_uploaded_id": None,
-    "upload_meta": None,
-    "upload_status": None,
-}.items():
-    if key not in st.session_state:
-        st.session_state[key] = val
+if "branch_list" not in st.session_state:
+    st.session_state.branch_list = list(BRANCH_OPTIONS)
+if "selected_branch" not in st.session_state:
+    st.session_state.selected_branch = BRANCH_OPTIONS[0]
+if "branch_dfs" not in st.session_state:
+    st.session_state.branch_dfs = {
+        b: sanitize_df(pd.DataFrame(DEFAULT_ROWS)) for b in BRANCH_OPTIONS
+    }
+if "branch_ver" not in st.session_state:
+    st.session_state.branch_ver = {b: 0 for b in BRANCH_OPTIONS}
+if "staff_list" not in st.session_state:
+    st.session_state.staff_list = list(DEFAULT_STAFF_OPTIONS)
+if "last_uploaded_id" not in st.session_state:
+    st.session_state.last_uploaded_id = None
+if "upload_meta" not in st.session_state:
+    st.session_state.upload_meta = None
+if "upload_status" not in st.session_state:
+    st.session_state.upload_status = None
 
 # --- Header & Branch Dropdown ---
 st.title("📊 Periodical Progress AI Dashboard")
@@ -409,8 +409,15 @@ with c_br2:
         nb = new_branch.strip()
         if nb not in st.session_state.branch_list:
             st.session_state.branch_list.append(nb)
+            st.session_state.branch_dfs[nb] = sanitize_df(pd.DataFrame(DEFAULT_ROWS))
+            st.session_state.branch_ver[nb] = 0
         st.session_state.selected_branch = nb
         st.rerun()
+
+active_branch = st.session_state.selected_branch
+if active_branch not in st.session_state.branch_dfs:
+    st.session_state.branch_dfs[active_branch] = sanitize_df(pd.DataFrame(DEFAULT_ROWS))
+    st.session_state.branch_ver[active_branch] = 0
 
 # --- File Upload ---
 uploaded = st.file_uploader(
@@ -423,20 +430,23 @@ if uploaded is not None:
     if file_id != st.session_state.last_uploaded_id or reload_clicked:
         try:
             parsed_df, meta = parse_uploaded_file(uploaded)
-            st.session_state.editor_df = sanitize_df(parsed_df)
-            for name_val in st.session_state.editor_df["FO_Name"].unique():
+            clean_parsed = sanitize_df(parsed_df)
+            target_branch = meta.get("branch") or active_branch
+            if target_branch not in st.session_state.branch_list:
+                st.session_state.branch_list.append(target_branch)
+            st.session_state.branch_dfs[target_branch] = clean_parsed
+            st.session_state.branch_ver[target_branch] = st.session_state.branch_ver.get(target_branch, 0) + 1
+            st.session_state.selected_branch = target_branch
+            active_branch = target_branch
+
+            for name_val in clean_parsed["FO_Name"].unique():
                 if name_val and name_val not in st.session_state.staff_list:
                     st.session_state.staff_list.append(name_val)
-            if meta.get("branch"):
-                br = meta["branch"]
-                if br not in st.session_state.branch_list:
-                    st.session_state.branch_list.append(br)
-                st.session_state.selected_branch = br
-            meta["rows"] = len(st.session_state.editor_df)
+
+            meta["rows"] = len(clean_parsed)
             st.session_state.upload_meta = meta
             st.session_state.last_uploaded_id = file_id
-            st.session_state.editor_key_id += 1
-            st.session_state.upload_status = ("success", f"`{uploaded.name}` থেকে {len(st.session_state.editor_df)}টি সারি লোড হয়েছে।")
+            st.session_state.upload_status = ("success", f"`{uploaded.name}` থেকে {len(clean_parsed)}টি সারি `{target_branch}`-এ লোড হয়েছে।")
             st.rerun()
         except Exception as e:
             st.session_state.upload_status = ("error", f"ফাইল পড়তে সমস্যা হয়েছে: {e}")
@@ -454,7 +464,7 @@ if st.session_state.upload_meta:
     mc2.metric("ফরম্যাট / সাইজ", f"{m.get('format', '-')} ({m.get('size_kb', 0):.2f} KB)")
     mc3.metric("রিপোর্টিং সময়", m.get("reporting_date") or "-")
     mc4.metric("মোট FO সারি", f"{m.get('rows', 0):.2f}")
-    st.dataframe(st.session_state.editor_df.head(5), use_container_width=True)
+    st.dataframe(st.session_state.branch_dfs[active_branch].head(5), use_container_width=True)
 
 # --- Staff Dropdown Management ---
 with st.expander("স্টাফ/FO ড্রপডাউন লিস্টে নতুন নাম যুক্ত করুন"):
@@ -463,57 +473,36 @@ with st.expander("স্টাফ/FO ড্রপডাউন লিস্টে
         ns = new_staff.strip()
         if ns not in st.session_state.staff_list:
             st.session_state.staff_list.append(ns)
+            st.session_state.branch_ver[active_branch] = st.session_state.branch_ver.get(active_branch, 0) + 1
             st.rerun()
 
-# --- Manual Editable Grid ---
-st.subheader(f"১. ম্যানুয়াল এডিটযোগ্য ডেটা — {st.session_state.selected_branch}")
+# --- Manual Editable Grid (Per-Branch, Direct Return Sync) ---
+st.subheader(f"১. ম্যানুয়াল এডিটযোগ্য ডেটা — {active_branch}")
+current_df = st.session_state.branch_dfs[active_branch]
 staff_options = sorted(
-    set(st.session_state.staff_list) | set(st.session_state.editor_df["FO_Name"].dropna().astype(str))
+    set(st.session_state.staff_list) | set(current_df["FO_Name"].dropna().astype(str))
 )
 
 column_config = {
     "FO_Code": st.column_config.TextColumn("FO Code"),
-    "FO_Name": st.column_config.SelectboxColumn("Staff / FO Name", options=staff_options, required=True),
+    "FO_Name": st.column_config.SelectboxColumn("Staff / FO Name", options=staff_options, required=False),
 }
 for col in NUMERIC_COLS:
     column_config[col] = st.column_config.NumberColumn(col, step=0.01, format="%.2f")
 
-editor_key = f"main_editor_{st.session_state.editor_key_id}"
-
-def _sync_editor():
-    state_val = st.session_state.get(editor_key)
-    if isinstance(state_val, dict):
-        base = st.session_state.editor_df.copy()
-        for row_idx, changes in state_val.get("edited_rows", {}).items():
-            idx = int(row_idx)
-            if idx in base.index:
-                for col, val in changes.items():
-                    if col in NUMERIC_COLS:
-                        base.loc[idx, col] = clean_num(val)
-                    else:
-                        base.loc[idx, col] = "" if val is None else str(val)
-        for new_row in state_val.get("added_rows", []):
-            row_dict = {c: (100.00 if c == "OTR_Prev" else (0.00 if c in NUMERIC_COLS else "")) for c in REQUIRED_COLS}
-            for col, val in new_row.items():
-                row_dict[col] = clean_num(val) if col in NUMERIC_COLS else ("" if val is None else str(val))
-            base = pd.concat([base, pd.DataFrame([row_dict])], ignore_index=True)
-        deleted = state_val.get("deleted_rows", [])
-        if deleted:
-            base = base.drop(index=[int(i) for i in deleted if int(i) in base.index]).reset_index(drop=True)
-        st.session_state.editor_df = base
+editor_key = f"editor_{active_branch}_{st.session_state.branch_ver[active_branch]}"
 
 edited_df = st.data_editor(
-    st.session_state.editor_df,
+    current_df,
     num_rows="dynamic",
     use_container_width=True,
     column_config=column_config,
     key=editor_key,
-    on_change=_sync_editor,
 )
-st.session_state.editor_df = edited_df
+st.session_state.branch_dfs[active_branch] = edited_df
 
 # --- Comparison & KPIs ---
-comp = compute_comparison(st.session_state.editor_df)
+comp = compute_comparison(st.session_state.branch_dfs[active_branch])
 
 c1, c2, c3, c4 = st.columns(4)
 for col_ui, metric, label in [
@@ -553,7 +542,17 @@ st.dataframe(due_styled, use_container_width=True)
 
 st.subheader("৪. ML স্যুট (IsolationForest + LOF + KMeans + Ridge)")
 ml_df = run_ml_suite(comp)
-st.dataframe(ml_df.style.format({"OTR_Curr": "{:.2f}", "PAR_Curr": "{:.2f}", "Due_Curr": "{:.2f}", "Loan_Diff": "{:.2f}", "Savings_Diff": "{:.2f}", "Projected_Next_OTR": "{:.2f}"}), use_container_width=True)
+st.dataframe(
+    ml_df.style.format({
+        "OTR_Curr": "{:.2f}",
+        "PAR_Curr": "{:.2f}",
+        "Due_Curr": "{:.2f}",
+        "Loan_Diff": "{:.2f}",
+        "Savings_Diff": "{:.2f}",
+        "Projected_Next_OTR": "{:.2f}",
+    }),
+    use_container_width=True,
+)
 
 st.subheader("৫. ভবিষ্যৎ করণীয় (LLM / AI পরামর্শ)")
-st.markdown(generate_llm_advice(st.session_state.selected_branch, comp, ml_df))
+st.markdown(generate_llm_advice(active_branch, comp, ml_df))

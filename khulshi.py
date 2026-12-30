@@ -1,551 +1,355 @@
 import io
-
+import os
 import re
-
+import numpy as np
 import pandas as pd
-
 import pdfplumber
-
 import streamlit as st
+from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+from sklearn.metrics import mean_absolute_error, r2_score
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.compose import ColumnTransformer
 
+try:
+    from xgboost import XGBClassifier, XGBRegressor
+    HAS_XGB = True
+except Exception:
+    HAS_XGB = False
 
+try:
+    from google import genai
+    HAS_GENAI = True
+except Exception:
+    HAS_GENAI = False
 
 st.set_page_config(
-
-    page_title="PDF Data Viewer & Comparison Dashboard",
-
+    page_title="MoM Target & ML Dashboard",
     layout="wide",
-
-    initial_sidebar_state="expanded"
-
 )
 
+st.title("📊 মাসিক তুলনা, অর্জনের হার ও ML ড্যাশবোর্ড")
+st.caption("Excel, CSV ও PDF আপলোড করে পূর্ববর্তী মাসের তুলনা, Achievement %, Scikit-learn/XGBoost পূর্বাভাস এবং LLM সামারি দেখুন।")
 
 
-st.title("📄 Universal PDF Data Viewer & Column Comparison Dashboard")
-
-st.caption("যেকোনো PDF ফাইল আপলোড করুন — এর ভেতরের টেবিল, টেক্সট, সংখ্যা দেখুন এবং কলামভিত্তিক তুলনা চিত্র (Comparison Chart) ও সারসংক্ষেপ বিশ্লেষণ করুন।")
-
-
-
-with st.sidebar:
-
-    st.header("📂 PDF Upload")
-
-    uploaded_pdf = st.file_uploader("PDF ফাইল নির্বাচন করুন (.pdf)", type=["pdf"])
-
-    extract_mode = st.radio(
-
-        "টেবিল রিডিং মোড",
-
-        ["Lines (দাগযুক্ত টেবিল)", "Text (দাগহীন/স্পেস-ভিত্তিক)", "Auto (উভয়ই চেষ্টা)"],
-
-        index=2
-
-    )
-
-    st.markdown("---")
-
-    st.markdown("যেকোনো PDF-এর টেবিলের কলামগুলোর মধ্যে তুলনা চিত্র (Bar / Line / Area / Summary) দেখতে পারবেন।")
-
-
-
-
-
-def parse_number(val):
-
-    if val is None:
-
-        return None
-
-    s = str(val).replace(",", "").replace("%", "").replace("৳", "").strip()
-
-    if s in ("", "-", "—", "N/A", "NA", "None", "nan"):
-
-        return None
-
-    if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", s):
-
-        try:
-
-            return float(s)
-
-        except ValueError:
-
-            return None
-
-    return None
-
-
-
-
-
-def extract_pdf_content(file_bytes, mode):
-
-    pages_data = []
-
-    all_table_rows = []
-
-
-
-    def run_tables(page, settings):
-
-        tables = page.extract_tables(settings) if settings else page.extract_tables()
-
-        rows = []
-
-        for t_idx, table in enumerate(tables or []):
-
-            for r_idx, row in enumerate(table):
-
-                if row and any(c is not None and str(c).strip() != "" for c in row):
-
-                    cleaned = [str(c).replace("\n", " ").strip() if c is not None else "" for c in row]
-
-                    rows.append((t_idx + 1, r_idx + 1, cleaned))
-
-        return rows
-
-
-
-    lines_settings = {"vertical_strategy": "lines", "horizontal_strategy": "lines", "snap_tolerance": 3}
-
-    text_settings = {"vertical_strategy": "text", "horizontal_strategy": "text", "snap_tolerance": 4}
-
-
-
+# -----------------------------
+# Helper: File Parsing
+# -----------------------------
+def extract_tables_from_pdf(file_bytes: bytes) -> pd.DataFrame:
+    rows = []
     with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
-
-        total_pages = len(pdf.pages)
-
-        for p_idx, page in enumerate(pdf.pages, start=1):
-
-            text = page.extract_text() or ""
-
-            if mode == "Lines (দাগযুক্ত টেবিল)":
-
-                p_tables = run_tables(page, lines_settings)
-
-            elif mode == "Text (দাগহীন/স্পেস-ভিত্তিক)":
-
-                p_tables = run_tables(page, text_settings)
-
-            else:
-
-                p_tables = run_tables(page, lines_settings)
-
-                if not p_tables:
-
-                    p_tables = run_tables(page, text_settings)
-
-
-
-            pages_data.append({
-
-                "page": p_idx,
-
-                "text": text,
-
-                "tables": p_tables
-
-            })
-
-
-
-            for t_no, r_no, cells in p_tables:
-
-                all_table_rows.append({"Page": p_idx, "Table": t_no, "Row": r_no, "Cells": cells})
-
-
-
-    return total_pages, pages_data, all_table_rows
-
-
-
-
-
-def tables_to_dataframe(table_rows):
-
-    if not table_rows:
-
+        for page in pdf.pages:
+            tables = page.extract_tables() or []
+            for tbl in tables:
+                for r in tbl:
+                    cleaned = [c.strip() if isinstance(c, str) else "" for c in r]
+                    if any(cleaned):
+                        rows.append(cleaned)
+    if not rows:
         return pd.DataFrame()
 
-    max_cols = max(len(r["Cells"]) for r in table_rows)
-
-    records = []
-
-    for r in table_rows:
-
-        rec = {"Page": r["Page"], "Table": r["Table"]}
-
-        for c_i in range(max_cols):
-
-            rec[f"Col {c_i + 1}"] = r["Cells"][c_i] if c_i < len(r["Cells"]) else ""
-
-        records.append(rec)
-
-    return pd.DataFrame(records)
-
-
-
-
-
-def extract_numbers_summary(pages_data):
-
-    num_pattern = re.compile(r"(?<!\w)[+-]?\d[\d,]*(?:\.\d+)?%?")
-
-    items = []
-
-    for p in pages_data:
-
-        for line in p["text"].splitlines():
-
-            matches = num_pattern.findall(line)
-
-            if matches:
-
-                items.append({
-
-                    "Page": p["page"],
-
-                    "Line": line.strip(),
-
-                    "Numbers Found": ", ".join(matches)
-
-                })
-
-    return pd.DataFrame(items)
-
-
-
-
-
-if uploaded_pdf is not None:
-
-    file_bytes = uploaded_pdf.getvalue()
-
-    total_pages, pages_data, all_table_rows = extract_pdf_content(file_bytes, extract_mode)
-
-    df_tables = tables_to_dataframe(all_table_rows)
-
-
-
-    k1, k2, k3, k4 = st.columns(4)
-
-    k1.metric("মোট পৃষ্ঠা", total_pages)
-
-    k2.metric("টেবিলের সারি", len(df_tables))
-
-    total_chars = sum(len(p["text"]) for p in pages_data)
-
-    k3.metric("মোট টেক্সট ক্যারেক্টার", f"{total_chars:,}")
-
-    k4.metric("ফাইলের সাইজ", f"{len(file_bytes) / 1024:.1f} KB")
-
-
-
-    f1, f2 = st.columns([1, 2])
-
-    with f1:
-
-        page_options = ["সব পৃষ্ঠা (All Pages)"] + [f"Page {i}" for i in range(1, total_pages + 1)]
-
-        selected_page = st.selectbox("পৃষ্ঠা ফিল্টার", page_options)
-
-    with f2:
-
-        search_q = st.text_input("🔍 যেকোনো শব্দ বা সংখ্যা দিয়ে খুঁজুন (Search)", "").strip()
-
-
-
-    tab1, tab2, tab3, tab4 = st.tabs([
-
-        "📊 Extracted Tables",
-
-        "📈 Column Comparison Chart",
-
-        "📝 Full Text View",
-
-        "🔢 Detected Numbers"
-
-    ])
-
-
-
-    with tab1:
-
-        if df_tables.empty:
-
-            st.warning("এই PDF-এ কোনো স্ট্রাকচার্ড টেবিল পাওয়া যায়নি। বাম পাশ থেকে **Text (দাগহীন/স্পেস-ভিত্তিক)** মোড চেষ্টা করুন অথবা **Full Text View** ট্যাব দেখুন।")
-
-        else:
-
-            view_df = df_tables.copy()
-
-            if selected_page != "সব পৃষ্ঠা (All Pages)":
-
-                p_num = int(selected_page.replace("Page ", ""))
-
-                view_df = view_df[view_df["Page"] == p_num]
-
-            if search_q:
-
-                mask = view_df.apply(lambda r: search_q.lower() in " ".join(str(v) for v in r.values).lower(), axis=1)
-
-                view_df = view_df[mask]
-
-
-
-            st.dataframe(view_df, use_container_width=True, hide_index=True)
-
-
-
-            c_dl1, c_dl2 = st.columns(2)
-
-            with c_dl1:
-
-                csv_data = view_df.to_csv(index=False).encode("utf-8-sig")
-
-                st.download_button("📥 টেবিল CSV হিসেবে ডাউনলোড", csv_data, "pdf_extracted_tables.csv", "text/csv")
-
-            with c_dl2:
-
-                excel_buf = io.BytesIO()
-
-                with pd.ExcelWriter(excel_buf, engine="openpyxl") as writer:
-
-                    view_df.to_excel(writer, index=False, sheet_name="PDF_Tables")
-
-                excel_buf.seek(0)
-
-                st.download_button(
-
-                    "📥 টেবিল Excel (.xlsx) হিসেবে ডাউনলোড",
-
-                    excel_buf,
-
-                    "pdf_extracted_tables.xlsx",
-
-                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-
-                )
-
-
-
-    with tab2:
-
-        if df_tables.empty:
-
-            st.warning("তুলনা চিত্র দেখার জন্য PDF-এ টেবিল ডেটা প্রয়োজন।")
-
-        else:
-
-            chart_df = df_tables.copy()
-
-            if selected_page != "সব পৃষ্ঠা (All Pages)":
-
-                p_num = int(selected_page.replace("Page ", ""))
-
-                chart_df = chart_df[chart_df["Page"] == p_num]
-
-
-
-            col_candidates = [c for c in chart_df.columns if c.startswith("Col ")]
-
-            numeric_cols = []
-
-            num_matrix = pd.DataFrame(index=chart_df.index)
-
-            for c in col_candidates:
-
-                parsed = chart_df[c].apply(parse_number)
-
-                if parsed.notna().sum() >= 2:
-
-                    numeric_cols.append(c)
-
-                    num_matrix[c] = parsed
-
-
-
-            if not numeric_cols:
-
-                st.info("এই টেবিলের কলামগুলোতে তুলনা করার মতো পর্যাপ্ত সংখ্যাসূচক তথ্য পাওয়া যায়নি।")
-
-            else:
-
-                label_options = ["Row Index"] + [c for c in col_candidates if c not in numeric_cols]
-
-                c_ctrl1, c_ctrl2, c_ctrl3 = st.columns([2, 2, 1])
-
-                with c_ctrl1:
-
-                    selected_cols = st.multiselect(
-
-                        "তুলনা করার কলামগুলো নির্বাচন করুন",
-
-                        numeric_cols,
-
-                        default=numeric_cols[:min(4, len(numeric_cols))]
-
-                    )
-
-                with c_ctrl2:
-
-                    label_col = st.selectbox("লেবেল / সারির নাম (X-axis)", label_options, index=0)
-
-                with c_ctrl3:
-
-                    chart_type = st.selectbox("চার্টের ধরন", ["Bar Chart", "Line Chart", "Area Chart"])
-
-
-
-                if selected_cols:
-
-                    plot_df = num_matrix[selected_cols].copy()
-
-                    if label_col == "Row Index":
-
-                        plot_df.index = [f"Row {i + 1}" for i in range(len(plot_df))]
-
-                    else:
-
-                        labels = chart_df[label_col].astype(str).str.strip()
-
-                        labels = [lbl if lbl else f"Row {i + 1}" for i, lbl in enumerate(labels)]
-
-                        seen = {}
-
-                        uniq_labels = []
-
-                        for lbl in labels:
-
-                            cnt = seen.get(lbl, 0) + 1
-
-                            seen[lbl] = cnt
-
-                            uniq_labels.append(f"{lbl} ({cnt})" if cnt > 1 else lbl)
-
-                        plot_df.index = uniq_labels
-
-
-
-                    st.subheader("কলামভিত্তিক তুলনা চিত্র (Row-wise Comparison)")
-
-                    if chart_type == "Bar Chart":
-
-                        st.bar_chart(plot_df, use_container_width=True)
-
-                    elif chart_type == "Line Chart":
-
-                        st.line_chart(plot_df, use_container_width=True)
-
-                    else:
-
-                        st.area_chart(plot_df, use_container_width=True)
-
-
-
-                    st.subheader("কলামভিত্তিক মোট ও গড় তুলনা (Column Summary)")
-
-                    summary_df = pd.DataFrame({
-
-                        "Column": selected_cols,
-
-                        "Count": [int(plot_df[c].notna().sum()) for c in selected_cols],
-
-                        "Sum (মোট)": [plot_df[c].sum() for c in selected_cols],
-
-                        "Mean (গড়)": [plot_df[c].mean() for c in selected_cols],
-
-                        "Min": [plot_df[c].min() for c in selected_cols],
-
-                        "Max": [plot_df[c].max() for c in selected_cols],
-
-                    })
-
-                    st.dataframe(
-
-                        summary_df.style.format({
-
-                            "Sum (মোট)": "{:,.2f}",
-
-                            "Mean (গড়)": "{:,.2f}",
-
-                            "Min": "{:,.2f}",
-
-                            "Max": "{:,.2f}",
-
-                        }),
-
-                        use_container_width=True,
-
-                        hide_index=True
-
-                    )
-
-                    st.bar_chart(summary_df.set_index("Column")[["Sum (মোট)", "Mean (গড়)"]], use_container_width=True)
-
-
-
-    with tab3:
-
-        for p in pages_data:
-
-            if selected_page != "সব পৃষ্ঠা (All Pages)" and selected_page != f"Page {p['page']}":
-
-                continue
-
-            txt = p["text"]
-
-            if search_q and search_q.lower() not in txt.lower():
-
-                continue
-
-            with st.expander(f"পৃষ্ঠা {p['page']}", expanded=(total_pages == 1 or bool(search_q))):
-
-                st.text_area(f"Page {p['page']} Text", txt, height=260, label_visibility="collapsed")
-
-
-
-        combined_txt = "\n\n--- PAGE BREAK ---\n\n".join(f"[Page {p['page']}]\n{p['text']}" for p in pages_data)
-
-        st.download_button(
-
-            "📥 সম্পূর্ণ টেক্সট (.txt) ডাউনলোড",
-
-            combined_txt.encode("utf-8"),
-
-            "pdf_extracted_text.txt",
-
-            "text/plain"
-
-        )
-
-
-
-    with tab4:
-
-        df_nums = extract_numbers_summary(pages_data)
-
-        if df_nums.empty:
-
-            st.info("কোনো সংখ্যাসূচক লাইন পাওয়া যায়নি।")
-
-        else:
-
-            if selected_page != "সব পৃষ্ঠা (All Pages)":
-
-                p_num = int(selected_page.replace("Page ", ""))
-
-                df_nums = df_nums[df_nums["Page"] == p_num]
-
-            if search_q:
-
-                df_nums = df_nums[df_nums["Line"].str.contains(re.escape(search_q), case=False, na=False)]
-
-            st.dataframe(df_nums, use_container_width=True, hide_index=True)
-
+    max_len = max(len(r) for r in rows)
+    padded = [r + [""] * (max_len - len(r)) for r in rows]
+    header = padded[0]
+    header = [h if h else f"col_{i+1}" for i, h in enumerate(header)]
+    df = pd.DataFrame(padded[1:], columns=header)
+    return df
+
+
+def load_uploaded_file(uploaded_file) -> pd.DataFrame:
+    name = uploaded_file.name.lower()
+    raw = uploaded_file.getvalue()
+
+    if name.endswith(".csv"):
+        return pd.read_csv(io.BytesIO(raw))
+    if name.endswith((".xlsx", ".xls")):
+        xl = pd.ExcelFile(io.BytesIO(raw))
+        sheet = st.sidebar.selectbox("Excel Sheet নির্বাচন করুন", xl.sheet_names)
+        return xl.parse(sheet)
+    if name.endswith(".pdf"):
+        df = extract_tables_from_pdf(raw)
+        if df.empty:
+            st.warning("PDF-এ স্ট্রাকচার্ড টেবিল পাওয়া যায়নি। নিচে raw text দেখানো হলো।")
+            with pdfplumber.open(io.BytesIO(raw)) as pdf:
+                text = "\n".join(p.extract_text() or "" for p in pdf.pages)
+            st.text_area("PDF Text", text, height=220)
+        return df
+    return pd.DataFrame()
+
+
+def clean_numeric_series(s: pd.Series) -> pd.Series:
+    cleaned = (
+        s.astype(str)
+        .str.replace(",", "", regex=False)
+        .str.replace("%", "", regex=False)
+        .str.replace(r"[^\d\.\-]", "", regex=True)
+        .str.strip()
+    )
+    return pd.to_numeric(cleaned, errors="coerce")
+
+
+def style_variance_table(df: pd.DataFrame, diff_cols: list[str]):
+    def color_val(val):
+        if pd.isna(val):
+            return ""
+        try:
+            v = float(val)
+        except Exception:
+            return ""
+        if v > 0:
+            return "background-color: #dcfce7; color: #166534; font-weight: 600;"
+        if v < 0:
+            return "background-color: #fee2e2; color: #991b1b; font-weight: 600;"
+        return ""
+
+    styled = df.style.format(
+        {
+            "Prev_Target": "{:,.2f}",
+            "Prev_Actual": "{:,.2f}",
+            "Prev_Ach_%": "{:.2f}%",
+            "Curr_Target": "{:,.2f}",
+            "Curr_Actual": "{:,.2f}",
+            "Curr_Ach_%": "{:.2f}%",
+            "MoM_Diff": "{:+,.2f}",
+            "MoM_Growth_%": "{:+.2f}%",
+            "Ach_Diff_pp": "{:+.2f} pp",
+        },
+        na_rep="-",
+    )
+    existing = [c for c in diff_cols if c in df.columns]
+    if existing:
+        styled = styled.map(color_val, subset=existing)
+    return styled
+
+
+# -----------------------------
+# Sidebar Upload & Mapping
+# -----------------------------
+uploaded = st.sidebar.file_uploader(
+    "ফাইল আপলোড করুন (Excel / CSV / PDF)",
+    type=["xlsx", "xls", "csv", "pdf"],
+)
+
+if not uploaded:
+    st.info("শুরু করতে বাম পাশের মেনু থেকে একটি Excel, CSV অথবা PDF ফাইল আপলোড করুন।")
+    st.stop()
+
+df_raw = load_uploaded_file(uploaded)
+if df_raw.empty:
+    st.error("ফাইল থেকে কোনো ডেটা পার্স করা যায়নি।")
+    st.stop()
+
+st.subheader("১. Raw Data Preview (Unlocked View)")
+st.dataframe(df_raw, use_container_width=True, height=240)
+
+cols = list(df_raw.columns)
+c1, c2, c3, c4, c5 = st.columns(5)
+branch_col = c1.selectbox("Branch / Entity কলাম", ["(None)"] + cols, index=1 if len(cols) > 0 else 0)
+month_col = c2.selectbox("Month / Period কলাম", cols, index=min(1, len(cols) - 1))
+metric_col = c3.selectbox("Metric / KPI কলাম (ঐচ্ছিক)", ["(None)"] + cols)
+target_col = c4.selectbox("Target কলাম", cols, index=min(2, len(cols) - 1))
+actual_col = c5.selectbox("Actual / Achievement কলাম", cols, index=min(3, len(cols) - 1))
+
+df = df_raw.copy()
+df["_month_str"] = df[month_col].astype(str).str.strip()
+df["_month_dt"] = pd.to_datetime(df["_month_str"], errors="coerce")
+df["_target"] = clean_numeric_series(df[target_col])
+df["_actual"] = clean_numeric_series(df[actual_col])
+df["_branch"] = df[branch_col].astype(str).str.strip() if branch_col != "(None)" else "All"
+df["_metric"] = df[metric_col].astype(str).str.strip() if metric_col != "(None)" else "Portfolio"
+
+df = df.dropna(subset=["_target", "_actual"])
+if df.empty:
+    st.error("Target বা Actual কলামে বৈধ সংখ্যা পাওয়া যায়নি।")
+    st.stop()
+
+# Sort periods chronologically if parseable, else lexicographically
+if df["_month_dt"].notna().sum() >= max(2, int(0.6 * len(df))):
+    df["_period_key"] = df["_month_dt"].dt.to_period("M").astype(str)
 else:
+    df["_period_key"] = df["_month_str"]
 
-    st.info("👈 শুরু করতে বাম পাশের সাইডবার থেকে যেকোনো **PDF ফাইল** আপলোড করুন।")
+periods = sorted(df["_period_key"].unique())
+if len(periods) < 2:
+    st.warning("পূর্ববর্তী মাসের সাথে তুলনা করার জন্য অন্তত ২টি মাসের ডেটা প্রয়োজন।")
+    st.stop()
+
+p1, p2 = st.columns(2)
+prev_period = p1.selectbox("পূর্ববর্তী মাস (Previous Month)", periods, index=len(periods) - 2)
+curr_period = p2.selectbox("বর্তমান মাস (Current Month)", periods, index=len(periods) - 1)
+
+# -----------------------------
+# 2. MoM Comparison & Achievement
+# -----------------------------
+st.subheader("২. পূর্ববর্তী মাস বনাম বর্তমান মাস (তুলনামূলক টেবিল)")
+
+group_cols = ["_branch", "_metric"] if metric_col != "(None)" else ["_branch"]
+
+prev_df = (
+    df[df["_period_key"] == prev_period]
+    .groupby(group_cols, as_index=False)[["_target", "_actual"]]
+    .sum()
+    .rename(columns={"_target": "Prev_Target", "_actual": "Prev_Actual"})
+)
+curr_df = (
+    df[df["_period_key"] == curr_period]
+    .groupby(group_cols, as_index=False)[["_target", "_actual"]]
+    .sum()
+    .rename(columns={"_target": "Curr_Target", "_actual": "Curr_Actual"})
+)
+
+comp = pd.merge(prev_df, curr_df, on=group_cols, how="outer").fillna(0)
+comp["Prev_Ach_%"] = np.where(comp["Prev_Target"] > 0, (comp["Prev_Actual"] / comp["Prev_Target"]) * 100, np.nan)
+comp["Curr_Ach_%"] = np.where(comp["Curr_Target"] > 0, (comp["Curr_Actual"] / comp["Curr_Target"]) * 100, np.nan)
+comp["MoM_Diff"] = comp["Curr_Actual"] - comp["Prev_Actual"]
+comp["MoM_Growth_%"] = np.where(
+    comp["Prev_Actual"] != 0,
+    ((comp["Curr_Actual"] - comp["Prev_Actual"]) / comp["Prev_Actual"].abs()) * 100,
+    np.nan,
+)
+comp["Ach_Diff_pp"] = comp["Curr_Ach_%"] - comp["Prev_Ach_%"]
+
+rename_map = {"_branch": "Branch", "_metric": "Metric"}
+comp_view = comp.rename(columns=rename_map)
+
+# KPI Summary
+tot_prev_t = comp["Prev_Target"].sum()
+tot_prev_a = comp["Prev_Actual"].sum()
+tot_curr_t = comp["Curr_Target"].sum()
+tot_curr_a = comp["Curr_Actual"].sum()
+curr_ach = (tot_curr_a / tot_curr_t * 100) if tot_curr_t > 0 else 0.0
+prev_ach = (tot_prev_a / tot_prev_t * 100) if tot_prev_t > 0 else 0.0
+
+k1, k2, k3, k4 = st.columns(4)
+k1.metric(f"{curr_period} Target", f"{tot_curr_t:,.2f}")
+k2.metric(f"{curr_period} Actual", f"{tot_curr_a:,.2f}", f"{tot_curr_a - tot_prev_a:+,.2f} vs {prev_period}")
+k3.metric(f"{curr_period} Achievement %", f"{curr_ach:.2f}%", f"{curr_ach - prev_ach:+.2f} pp")
+k4.metric("Target Gap (Curr)", f"{tot_curr_a - tot_curr_t:+,.2f}")
+
+st.dataframe(
+    style_variance_table(comp_view, ["MoM_Diff", "MoM_Growth_%", "Ach_Diff_pp"]),
+    use_container_width=True,
+    height=340,
+)
+
+# -----------------------------
+# 3. ML: Regression & Classification
+# -----------------------------
+st.subheader("৩. Scikit-learn / XGBoost — Target Attainment মডেল")
+
+ml_df = df.copy()
+ml_df["ach_ratio"] = np.where(ml_df["_target"] > 0, ml_df["_actual"] / ml_df["_target"], 0.0)
+ml_df["target_met"] = (ml_df["ach_ratio"] >= 1.0).astype(int)
+
+model_choice = st.selectbox(
+    "অ্যালগরিদম নির্বাচন করুন",
+    ["RandomForest (Sklearn)"] + (["XGBoost"] if HAS_XGB else []),
+)
+
+if len(ml_df) >= 12 and ml_df["target_met"].nunique() >= 2:
+    cat_cols = ["_branch", "_metric", "_period_key"]
+    num_cols = ["_target"]
+
+    X = ml_df[cat_cols + num_cols]
+    y_reg = ml_df["ach_ratio"]
+    y_clf = ml_df["target_met"]
+
+    preprocessor = ColumnTransformer(
+        transformers=[
+            ("cat", OneHotEncoder(handle_unknown="ignore"), cat_cols),
+            ("num", StandardScaler(), num_cols),
+        ]
+    )
+
+    X_train, X_test, yr_train, yr_test, yc_train, yc_test = train_test_split(
+        X, y_reg, y_clf, test_size=0.25, random_state=42
+    )
+
+    if model_choice == "XGBoost" and HAS_XGB:
+        reg_estimator = XGBRegressor(n_estimators=120, max_depth=4, learning_rate=0.08, random_state=42)
+        clf_estimator = XGBClassifier(n_estimators=120, max_depth=4, learning_rate=0.08, eval_metric="logloss", random_state=42)
+    else:
+        reg_estimator = RandomForestRegressor(n_estimators=150, random_state=42)
+        clf_estimator = RandomForestClassifier(n_estimators=150, random_state=42)
+
+    reg_pipe = Pipeline([("prep", preprocessor), ("model", reg_estimator)])
+    clf_pipe = Pipeline([("prep", preprocessor), ("model", clf_estimator)])
+
+    reg_pipe.fit(X_train, yr_train)
+    clf_pipe.fit(X_train, yc_train)
+
+    yr_pred = reg_pipe.predict(X_test)
+    mae = mean_absolute_error(yr_test, yr_pred)
+    r2 = r2_score(yr_test, yr_pred) if len(yr_test) > 1 else np.nan
+
+    m1, m2 = st.columns(2)
+    m1.metric("Regression MAE (Ach Ratio)", f"{mae:.3f}")
+    m2.metric("Regression R²", f"{r2:.3f}" if pd.notna(r2) else "N/A")
+
+    # Next-month / current-period risk & shortfall action plan
+    curr_pred_df = comp.copy()
+    curr_pred_df["_period_key"] = curr_period
+    curr_pred_df["_target"] = curr_pred_df["Curr_Target"]
+    curr_pred_df["Pred_Ach_Ratio"] = reg_pipe.predict(curr_pred_df[cat_cols + num_cols])
+    curr_pred_df["Target_Met_Prob_%"] = clf_pipe.predict_proba(curr_pred_df[cat_cols + num_cols])[:, 1] * 100
+    curr_pred_df["Required_Gap_To_100%"] = np.maximum(0.0, curr_pred_df["Curr_Target"] - curr_pred_df["Curr_Actual"])
+    curr_pred_df["Action_Status"] = np.where(
+        curr_pred_df["Target_Met_Prob_%"] >= 70,
+        "On Track",
+        np.where(curr_pred_df["Target_Met_Prob_%"] >= 40, "Watchlist", "High Risk - Push Needed"),
+    )
+
+    action_cols = ["_branch"] + (["_metric"] if metric_col != "(None)" else []) + [
+        "Curr_Target",
+        "Curr_Actual",
+        "Required_Gap_To_100%",
+        "Pred_Ach_Ratio",
+        "Target_Met_Prob_%",
+        "Action_Status",
+    ]
+    st.dataframe(
+        curr_pred_df[action_cols].rename(columns={"_branch": "Branch", "_metric": "Metric"}),
+        use_container_width=True,
+    )
+else:
+    # Heuristic / Gap-based fallback when dataset is small
+    st.info("ML ট্রেনিংয়ের জন্য পর্যাপ্ত বৈচিত্র্যময় সারি কম থাকায় Rule-based Target Gap Action Plan দেখানো হলো।")
+    gap_df = comp.copy()
+    gap_df["Shortfall_To_Target"] = np.maximum(0.0, gap_df["Curr_Target"] - gap_df["Curr_Actual"])
+    gap_df["Daily_Run_Rate_Needed_30d"] = gap_df["Shortfall_To_Target"] / 30.0
+    st.dataframe(gap_df, use_container_width=True)
+
+# -----------------------------
+# 4. Optional LLM Executive Summary
+# -----------------------------
+st.subheader("৪. LLM Executive Summary (ঐচ্ছিক)")
+api_key = os.getenv("GEMINI_API_KEY", "")
+if st.button("Gemini দিয়ে সামারি তৈরি করুন"):
+    if not HAS_GENAI or not api_key:
+        st.warning("LLM সামারির জন্য `google-genai` ইনস্টল এবং `GEMINI_API_KEY` সেট থাকতে হবে।")
+    else:
+        client = genai.Client(api_key=api_key)
+        summary_payload = comp_view.head(25).to_csv(index=False)
+        prompt = (
+            f"পূর্ববর্তী মাস ({prev_period}) বনাম বর্তমান মাস ({curr_period}) এর তুলনামূলক ডেটা নিচে দেওয়া হলো:\n"
+            f"{summary_payload}\n"
+            "বাংলায় সংক্ষিপ্ত ৩-৪টি পয়েন্টে অর্জনের হার, সবচেয়ে ভালো ও পিছিয়ে থাকা শাখা/মেট্রিক এবং পরবর্তী মাসের করণীয় লিখুন।"
+        )
+        resp = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
+        st.markdown(resp.text)
+
+# -----------------------------
+# 5. Export
+# -----------------------------
+out_buf = io.BytesIO()
+with pd.ExcelWriter(out_buf, engine="openpyxl") as writer:
+    comp_view.to_excel(writer, sheet_name="MoM_Comparison", index=False)
+    df_raw.to_excel(writer, sheet_name="Raw_Data", index=False)
+
+st.download_button(
+    label="📥 তুলনামূলক রিপোর্ট (Excel) ডাউনলোড করুন",
+    data=out_buf.getvalue(),
+    file_name=f"mom_comparison_{prev_period}_to_{curr_period}.xlsx",
+    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+)

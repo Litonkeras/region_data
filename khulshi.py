@@ -27,11 +27,11 @@ NUMERIC_COLS = [
     "PAR_Prev", "PAR_Curr",
 ]
 
-REQUIRED_COLS = ["FO_Code", "FO_Name"] + NUMERIC_COLS
+REQUIRED_COLS = ["FO_Name"] + NUMERIC_COLS
 
 DEMO_ROWS = [
     {
-        "FO_Code": "2061", "FO_Name": "Md Asadul Islam",
+        "FO_Name": "Md Asadul Islam",
         "Member_Prev": 15.00, "Member_Curr": 16.00,
         "Borrower_Prev": 9.00, "Borrower_Curr": 10.00,
         "Savings_Prev": 156015.00, "Savings_Curr": 177343.00,
@@ -41,7 +41,7 @@ DEMO_ROWS = [
         "PAR_Prev": 0.00, "PAR_Curr": 0.00,
     },
     {
-        "FO_Code": "2171", "FO_Name": "MD ABDUL KADER",
+        "FO_Name": "MD ABDUL KADER",
         "Member_Prev": 147.00, "Member_Curr": 140.00,
         "Borrower_Prev": 92.00, "Borrower_Curr": 86.00,
         "Savings_Prev": 1411799.00, "Savings_Curr": 1286220.00,
@@ -51,7 +51,7 @@ DEMO_ROWS = [
         "PAR_Prev": 0.00, "PAR_Curr": 17.16,
     },
     {
-        "FO_Code": "2926", "FO_Name": "MD JUEL RANA",
+        "FO_Name": "MD JUEL RANA",
         "Member_Prev": 266.00, "Member_Curr": 266.00,
         "Borrower_Prev": 167.00, "Borrower_Curr": 170.00,
         "Savings_Prev": 4315236.00, "Savings_Curr": 4510651.00,
@@ -66,7 +66,7 @@ DEMO_ROWS = [
 def make_empty_df(rows: int = 3) -> pd.DataFrame:
     data = []
     for _ in range(rows):
-        row = {"FO_Code": "", "FO_Name": ""}
+        row = {"FO_Name": ""}
         for col in NUMERIC_COLS:
             row[col] = np.nan
         data.append(row)
@@ -79,9 +79,8 @@ def enforce_dtypes(df: pd.DataFrame) -> pd.DataFrame:
     d = df.copy()
     for col in REQUIRED_COLS:
         if col not in d.columns:
-            d[col] = "" if col in ("FO_Code", "FO_Name") else np.nan
+            d[col] = "" if col == "FO_Name" else np.nan
     d = d[REQUIRED_COLS].reset_index(drop=True)
-    d["FO_Code"] = d["FO_Code"].fillna("").astype(str)
     d["FO_Name"] = d["FO_Name"].fillna("").astype(str)
     for col in NUMERIC_COLS:
         d[col] = pd.to_numeric(d[col], errors="coerce").astype("float64")
@@ -114,7 +113,6 @@ def cells_to_record(cells: list[str]) -> dict | None:
         due_prev = clean_num(cells[22]) if len(cells) > 22 else 0.00
         due_curr = clean_num(cells[26]) if len(cells) > 26 else 0.00
         return {
-            "FO_Code": cells[1],
             "FO_Name": cells[2],
             "Member_Prev": clean_num(cells[3]),
             "Member_Curr": clean_num(cells[4]),
@@ -173,7 +171,6 @@ def map_dataframe_columns(df: pd.DataFrame) -> pd.DataFrame:
         return pd.Series(["" if is_str else default] * len(df))
 
     return pd.DataFrame({
-        "FO_Code": pick(["fo_code", "field officer code", "code"], "", True).astype(str),
         "FO_Name": pick(["fo_name", "field officer name", "staff", "name"], "", True).astype(str),
         "Member_Prev": pick(["member_prev", "member prev", "prev member"]).map(clean_num),
         "Member_Curr": pick(["member_curr", "member curr", "member balance"]).map(clean_num),
@@ -330,7 +327,7 @@ def apply_editor_delta(base_df: pd.DataFrame, editor_state: dict | None) -> pd.D
     if added_rows:
         new_recs = []
         for row in added_rows:
-            rec = {c: ("" if c in ("FO_Code", "FO_Name") else np.nan) for c in REQUIRED_COLS}
+            rec = {c: ("" if c == "FO_Name" else np.nan) for c in REQUIRED_COLS}
             if isinstance(row, dict):
                 for col, val in row.items():
                     if col in NUMERIC_COLS:
@@ -360,11 +357,6 @@ def append_audit_log(action: str, detail: str = ""):
 
 def validate_inputs(df: pd.DataFrame) -> list[str]:
     warnings = []
-    codes = [c.strip() for c in df["FO_Code"].astype(str) if c.strip()]
-    dups = sorted({c for c in codes if codes.count(c) > 1})
-    if dups:
-        warnings.append(f"⚠️ ডুপ্লিকেট FO Code পাওয়া গেছে: {', '.join(dups)}")
-
     for col in ("OTR_Prev", "OTR_Curr", "PAR_Prev", "PAR_Curr"):
         vals = pd.to_numeric(df[col], errors="coerce").dropna()
         bad = vals[(vals < 0) | (vals > 100)]
@@ -392,7 +384,7 @@ def has_meaningful_data(comp: pd.DataFrame) -> bool:
 
 
 def run_ml_suite(comp: pd.DataFrame) -> pd.DataFrame:
-    res = comp[["FO_Code", "FO_Name", "OTR_Curr", "PAR_Curr", "Due_Curr", "Loan_Diff", "Savings_Diff"]].copy()
+    res = comp[["FO_Name", "OTR_Curr", "PAR_Curr", "Due_Curr", "Loan_Diff", "Savings_Diff"]].copy()
     n = len(res)
 
     inactive_mask = (
@@ -448,7 +440,7 @@ def run_consistency_audit(comp: pd.DataFrame) -> list[str]:
 
     findings = []
     for _, r in comp.iterrows():
-        label = r["FO_Name"] or r["FO_Code"] or "অজ্ঞাত FO"
+        label = r["FO_Name"] or "অজ্ঞাত FO"
         if r["Loan_Diff"] > 0 and r["Savings_Diff"] < 0:
             findings.append(f"⚠️ **{label}**: ঋণস্থিতি বেড়েছে (`{r['Loan_Diff']:+.2f}`), কিন্তু সঞ্চয় কমেছে (`{r['Savings_Diff']:+.2f}`)।")
         if r["OTR_Curr"] >= 95 and r["Due_Diff"] > 0:
@@ -472,7 +464,7 @@ def build_whatsapp_summary(branch_name: str, comp: pd.DataFrame, ml_df: pd.DataF
     top_risk = ml_df.sort_values("Risk_Score_0_100", ascending=False).head(2)
 
     risk_lines = [
-        f"• {row['FO_Name'] or row['FO_Code']}: Risk {row['Risk_Score_0_100']:.2f}/100 ({row['Anomaly_Status']})"
+        f"• {row['FO_Name'] or 'অজ্ঞাত FO'}: Risk {row['Risk_Score_0_100']:.2f}/100 ({row['Anomaly_Status']})"
         for _, row in top_risk.iterrows()
     ]
     return (
@@ -494,19 +486,22 @@ def answer_sheet_question(question: str, comp: pd.DataFrame, ml_df: pd.DataFrame
     if not has_meaningful_data(comp):
         return "ড্যাশবোর্ডে এখনো কোনো ডেটা নেই।"
 
-    merged = comp.merge(ml_df[["FO_Code", "Risk_Score_0_100", "Projected_Next_OTR"]], on="FO_Code", how="left")
+    merged = pd.concat(
+        [comp.reset_index(drop=True), ml_df[["Risk_Score_0_100", "Projected_Next_OTR"]].reset_index(drop=True)],
+        axis=1,
+    )
     if any(k in q for k in ("বকেয়া", "due")):
         row = merged.sort_values("Due_Diff", ascending=False).iloc[0]
-        return f"বকেয়ার পরিবর্তন সবচেয়ে বেশি **{row['FO_Name'] or row['FO_Code']}**-এর (`{row['Due_Diff']:+.2f}`, বর্তমান `{row['Due_Curr']:.2f}`)।"
+        return f"বকেয়ার পরিবর্তন সবচেয়ে বেশি **{row['FO_Name'] or 'অজ্ঞাত FO'}**-এর (`{row['Due_Diff']:+.2f}`, বর্তমান `{row['Due_Curr']:.2f}`)।"
     if any(k in q for k in ("ঝুঁকি", "risk", "ভিজিট", "par")):
         row = merged.sort_values("Risk_Score_0_100", ascending=False).iloc[0]
-        return f"সবচেয়ে বেশি ঝুঁকিতে আছেন **{row['FO_Name'] or row['FO_Code']}** (Risk Score: `{row['Risk_Score_0_100']:.2f}/100`, PAR: `{row['PAR_Curr']:.2f}%`)।"
+        return f"সবচেয়ে বেশি ঝুঁকিতে আছেন **{row['FO_Name'] or 'অজ্ঞাত FO'}** (Risk Score: `{row['Risk_Score_0_100']:.2f}/100`, PAR: `{row['PAR_Curr']:.2f}%`)।"
     if any(k in q for k in ("সঞ্চয়", "savings")):
         row = merged.sort_values("Savings_Diff", ascending=False).iloc[0]
-        return f"সঞ্চয়ে সবচেয়ে বেশি প্রবৃদ্ধি **{row['FO_Name'] or row['FO_Code']}**-এর (`{row['Savings_Diff']:+.2f}`)।"
+        return f"সঞ্চয়ে সবচেয়ে বেশি প্রবৃদ্ধি **{row['FO_Name'] or 'অজ্ঞাত FO'}**-এর (`{row['Savings_Diff']:+.2f}`)।"
     if any(k in q for k in ("otr", "পরের মাস", "প্রক্ষেপণ")):
         row = merged.sort_values("Projected_Next_OTR", ascending=True).iloc[0]
-        return f"প্রক্ষেপিত পরবর্তী OTR সবচেয়ে কম **{row['FO_Name'] or row['FO_Code']}**-এর (`{row['Projected_Next_OTR']:.2f}%`)।"
+        return f"প্রক্ষেপিত পরবর্তী OTR সবচেয়ে কম **{row['FO_Name'] or 'অজ্ঞাত FO'}**-এর (`{row['Projected_Next_OTR']:.2f}%`)।"
     return f"মোট সদস্য `{comp['Member_Curr'].sum():.0f}`, মোট বকেয়া `{comp['Due_Curr'].sum():.2f}`, গড় OTR `{comp['OTR_Curr'].mean():.2f}%`।"
 
 
@@ -514,10 +509,12 @@ def generate_llm_advice(branch_name: str, comp: pd.DataFrame, ml_df: pd.DataFram
     if not has_meaningful_data(comp):
         return "কোনো ফাইল আপলোড করা হয়নি বা সব সেল ফাঁকা আছে। ডেটা আপলোড করুন অথবা ম্যানুয়ালি টাইপ করুন।"
 
-    merged = comp.merge(
-        ml_df[["FO_Code", "Risk_Score_0_100", "Anomaly_Status", "Cluster_Group", "Projected_Next_OTR"]],
-        on="FO_Code",
-        how="left",
+    merged = pd.concat(
+        [
+            comp.reset_index(drop=True),
+            ml_df[["Risk_Score_0_100", "Anomaly_Status", "Cluster_Group", "Projected_Next_OTR"]].reset_index(drop=True),
+        ],
+        axis=1,
     )
 
     top_par = merged.sort_values("PAR_Curr", ascending=False).iloc[0]
@@ -527,8 +524,8 @@ def generate_llm_advice(branch_name: str, comp: pd.DataFrame, ml_df: pd.DataFram
 
     header_lines = [
         f"**মিটিং ব্রিফ — {branch_name}:** গড় PAR `{avg_par:.2f}%`, মোট বকেয়া পরিবর্তন `{total_due_diff:+,.2f}`। "
-        f"প্রথম ফোকাস: **{top_par['FO_Name'] or top_par['FO_Code']}** (PAR `{top_par['PAR_Curr']:.2f}%`), "
-        f"বকেয়া বৃদ্ধিতে শীর্ষে **{top_due['FO_Name'] or top_due['FO_Code']}** (`{top_due['Due_Diff']:+,.2f}`)।",
+        f"প্রথম ফোকাস: **{top_par['FO_Name'] or 'অজ্ঞাত FO'}** (PAR `{top_par['PAR_Curr']:.2f}%`), "
+        f"বকেয়া বৃদ্ধিতে শীর্ষে **{top_due['FO_Name'] or 'অজ্ঞাত FO'}** (`{top_due['Due_Diff']:+,.2f}`)।",
         "",
     ]
 
@@ -538,7 +535,7 @@ def generate_llm_advice(branch_name: str, comp: pd.DataFrame, ml_df: pd.DataFram
             from openai import OpenAI
             client = OpenAI(api_key=api_key)
             summary_rows = "\n".join(
-                f"- {r['FO_Name']} ({r['FO_Code']}): Risk {r['Risk_Score_0_100']:.2f}, PAR {r['PAR_Curr']:.2f}%, "
+                f"- {r['FO_Name']}: Risk {r['Risk_Score_0_100']:.2f}, PAR {r['PAR_Curr']:.2f}%, "
                 f"DueCurr {r['Due_Curr']:.2f}, DueDiff {r['Due_Diff']:+.2f}, MemDiff {r['Member_Diff']:+.0f}, "
                 f"BorDiff {r['Borrower_Diff']:+.0f}, SavDiff {r['Savings_Diff']:+.2f}, LoanDiff {r['Loan_Diff']:+.2f}, "
                 f"OTR {r['OTR_Curr']:.2f} (Proj {r['Projected_Next_OTR']:.2f}), Cluster {r['Cluster_Group']}"
@@ -570,7 +567,7 @@ def generate_llm_advice(branch_name: str, comp: pd.DataFrame, ml_df: pd.DataFram
     advice_lines = []
 
     for _, r in merged_sorted.iterrows():
-        name = r["FO_Name"] or r["FO_Code"] or "অজ্ঞাত FO"
+        name = r["FO_Name"] or "অজ্ঞাত FO"
         par = float(r["PAR_Curr"])
         due_curr = float(r["Due_Curr"])
         due_diff = float(r["Due_Diff"])
@@ -630,7 +627,14 @@ def generate_llm_advice(branch_name: str, comp: pd.DataFrame, ml_df: pd.DataFram
     return "\n".join(header_lines + advice_lines)
 
 
-def build_excel_export(branch_name: str, working_df: pd.DataFrame, comp: pd.DataFrame, due_df: pd.DataFrame, ml_df: pd.DataFrame, audit_df: pd.DataFrame) -> bytes | None:
+def build_excel_export(
+    branch_name: str,
+    working_df: pd.DataFrame,
+    comp: pd.DataFrame,
+    due_df: pd.DataFrame,
+    ml_df: pd.DataFrame,
+    audit_df: pd.DataFrame,
+) -> bytes | None:
     try:
         from openpyxl.styles import PatternFill
     except ImportError:
@@ -657,9 +661,17 @@ def build_excel_export(branch_name: str, working_df: pd.DataFrame, comp: pd.Data
                     cell = ws.cell(row=row_idx, column=col_idx)
                     if isinstance(cell.value, (int, float)) and not np.isnan(cell.value):
                         if h in pos_cols:
-                            cell.fill = green_fill if cell.value > 0 else (red_fill if cell.value < 0 else PatternFill(fill_type=None))
+                            cell.fill = (
+                                green_fill
+                                if cell.value > 0
+                                else (red_fill if cell.value < 0 else PatternFill(fill_type=None))
+                            )
                         else:
-                            cell.fill = red_fill if cell.value > 0 else (green_fill if cell.value < 0 else PatternFill(fill_type=None))
+                            cell.fill = (
+                                red_fill
+                                if cell.value > 0
+                                else (green_fill if cell.value < 0 else PatternFill(fill_type=None))
+                            )
 
     buf.seek(0)
     return buf.getvalue()
@@ -723,236 +735,207 @@ with s_col:
                 append_audit_log("Snapshot Restore", snap_file.name)
                 st.success("স্ন্যাপশট সফলভাবে পুনরুদ্ধার হয়েছে।")
         except Exception as e:
-            st.error(f"স্ন্যাপশট পড়া যায়নি: {e}")
+            st.error(f"স্ন্যাপশট লোড করা যায়নি: {e}")
 
 if uploaded is not None:
-    file_id = getattr(uploaded, "file_id", f"{uploaded.name}:{uploaded.size}")
-    reload_clicked = st.button("ফাইল পুনরায় লোড করুন")
-    if file_id != st.session_state.last_uploaded_id or reload_clicked:
+    st.session_state.preview_file_obj = uploaded
+    file_id = f"{uploaded.name}:{uploaded.size}"
+    if st.session_state.last_uploaded_id != file_id:
+        st.session_state.last_uploaded_id = file_id
         try:
             parsed_df, meta = parse_uploaded_file(uploaded)
-            clean_parsed = enforce_dtypes(parsed_df)
+            st.session_state.base_df = enforce_dtypes(parsed_df)
+            st.session_state.upload_meta = meta
             if meta.get("branch"):
                 st.session_state.active_branch = meta["branch"]
-            st.session_state.base_df = clean_parsed
-            st.session_state.preview_file_obj = None
             st.session_state.editor_ver += 1
-            meta["rows"] = len(clean_parsed)
-            st.session_state.upload_meta = meta
-            st.session_state.last_uploaded_id = file_id
-            st.session_state.upload_status = ("success", f"`{uploaded.name}` থেকে {len(clean_parsed)}টি সারি লোড হয়েছে।")
-            append_audit_log("File Upload", f"{uploaded.name} ({len(clean_parsed)} rows)")
-            st.rerun()
+            st.session_state.upload_status = ("success", f"পার্স সফল: {len(parsed_df)} জন FO লোড হয়েছে।")
+            append_audit_log("File Upload", f"{uploaded.name} ({len(parsed_df)} rows)")
         except Exception as e:
-            st.session_state.preview_file_obj = uploaded
-            st.session_state.upload_meta = {
-                "file_name": uploaded.name,
-                "size_kb": round(len(uploaded.getvalue()) / 1024, 2),
-                "format": uploaded.name.split(".")[-1].upper() if "." in uploaded.name else "FILE",
-                "reporting_date": None,
-                "rows": 0,
-            }
-            st.session_state.last_uploaded_id = file_id
-            st.session_state.upload_status = ("info", f"`{uploaded.name}` প্রিভিউ মোডে খোলা হয়েছে: {e}")
-            append_audit_log("Preview Upload", uploaded.name)
+            st.session_state.upload_meta = {"file_name": uploaded.name, "size_kb": round(uploaded.size / 1024, 2)}
+            st.session_state.upload_status = ("warning", str(e))
+            append_audit_log("Preview Only Upload", f"{uploaded.name} — {e}")
+
+# --- Sidebar Controls ---
+with st.sidebar:
+    st.header("নিয়ন্ত্রণ প্যানেল")
+    branch_input = st.text_input("ব্রাঞ্চের নাম", value=st.session_state.active_branch)
+    st.session_state.active_branch = branch_input.strip() or DEFAULT_BRANCH
+
+    col_b1, col_b2 = st.columns(2)
+    with col_b1:
+        if st.button("ডেমো ডেটা", use_container_width=True):
+            st.session_state.base_df = enforce_dtypes(pd.DataFrame(DEMO_ROWS))
+            st.session_state.editor_ver += 1
+            st.session_state.upload_status = ("info", "ডেমো ডেটা লোড হয়েছে।")
+            append_audit_log("Load Demo", "3 demo FOs")
             st.rerun()
-else:
-    if st.session_state.last_uploaded_id is not None:
-        st.session_state.last_uploaded_id = None
-        st.session_state.upload_meta = None
-        st.session_state.upload_status = None
-        st.session_state.preview_file_obj = None
-        st.session_state.active_branch = DEFAULT_BRANCH
-        st.session_state.base_df = make_empty_df(3)
-        st.session_state.editor_ver += 1
-        st.rerun()
+    with col_b2:
+        if st.button("সম্পূর্ণ ক্লিয়ার", use_container_width=True):
+            st.session_state.base_df = make_empty_df(3)
+            st.session_state.editor_ver += 1
+            st.session_state.upload_status = ("info", "সব ডেটা ক্লিয়ার করা হয়েছে।")
+            append_audit_log("Clear All", "Reset to empty table")
+            st.rerun()
 
+    st.divider()
+    st.subheader("অডিট ও স্ন্যাপশট")
+    st.caption(f"মোট এডিট লগ: {len(st.session_state.edit_audit_log)}")
+    snapshot_payload = json.dumps(
+        {
+            "branch": st.session_state.active_branch,
+            "saved_at": datetime.now().isoformat(),
+            "rows": st.session_state.base_df.to_dict(orient="records"),
+            "audit_log": st.session_state.edit_audit_log,
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+    st.download_button(
+        "স্ন্যাপশট সংরক্ষণ (.json)",
+        data=snapshot_payload.encode("utf-8"),
+        file_name=f"{st.session_state.active_branch.replace(' ', '_')}_snapshot.json",
+        mime="application/json",
+        use_container_width=True,
+    )
+
+# --- Upload Status Banner ---
 if st.session_state.upload_status:
-    kind, msg = st.session_state.upload_status
-    if kind == "success":
-        st.success(msg)
-    elif kind == "info":
-        st.info(msg)
-    else:
-        st.error(msg)
+    lvl, msg = st.session_state.upload_status
+    getattr(st, lvl)(msg)
 
-active_branch = st.session_state.active_branch
-editor_key = f"editor_{st.session_state.editor_ver}"
-
-# --- Initial File Info ---
 if st.session_state.upload_meta:
-    st.subheader("০. আপলোডকৃত ফাইলের প্রাথমিক তথ্য")
-    m = st.session_state.upload_meta
-    mc1, mc2, mc3, mc4 = st.columns(4)
-    mc1.metric("ফাইল", m.get("file_name", "-"))
-    mc2.metric("ফরম্যাট / সাইজ", f"{m.get('format', '-')} ({m.get('size_kb', 0):.2f} KB)")
-    mc3.metric("রিপোর্টিং সময়", m.get("reporting_date") or "-")
-    mc4.metric("মোট FO সারি", f"{m.get('rows', 0)}")
-    if st.session_state.preview_file_obj is None:
-        st.dataframe(st.session_state.base_df.head(5), use_container_width=True, hide_index=True)
+    meta = st.session_state.upload_meta
+    info_parts = [f"**ফাইল:** {meta.get('file_name', '-')}", f"**সাইজ:** {meta.get('size_kb', '-')} KB"]
+    if meta.get("reporting_date"):
+        info_parts.append(f"**রিপোর্টিং তারিখ:** {meta['reporting_date']}")
+    if meta.get("active_sheet"):
+        info_parts.append(f"**শিট:** {meta['active_sheet']}")
+    st.caption(" | ".join(info_parts))
 
 if st.session_state.preview_file_obj is not None:
-    render_universal_preview(st.session_state.preview_file_obj)
+    with st.expander("মূল ফাইল প্রিভিউ (Universal Viewer)", expanded=False):
+        render_universal_preview(st.session_state.preview_file_obj)
 
-# --- Manual Editable Grid ---
-h_col1, h_col2, h_col3, h_col4 = st.columns([3, 1, 1, 1])
-with h_col1:
-    st.subheader(f"১. ম্যানুয়াল এডিটযোগ্য ডেটা — {active_branch}")
-with h_col2:
-    save_clicked = st.button("পরিবর্তন সেভ করুন")
-with h_col3:
-    if st.button("সব সেল ফাঁকা করুন"):
-        st.session_state.base_df = make_empty_df(3)
-        st.session_state.editor_ver += 1
-        append_audit_log("Clear Grid", "All cells reset to blank")
-        st.rerun()
-with h_col4:
-    if st.button("ডেমো লোড (ট্রেনিং)"):
-        st.session_state.base_df = enforce_dtypes(pd.DataFrame(DEMO_ROWS))
-        st.session_state.editor_ver += 1
-        append_audit_log("Demo Load", "Loaded 3 sample FO rows")
-        st.rerun()
+# --- Editable Input Table ---
+st.subheader("১. ডেটা ইনপুট ও সরাসরি এডিট (২ দশমিক স্থান)")
+editor_key = f"fo_editor_{st.session_state.editor_ver}"
 
 column_config = {
-    "FO_Code": st.column_config.TextColumn("FO Code", disabled=False),
-    "FO_Name": st.column_config.TextColumn("Staff / FO Name", disabled=False),
+    "FO_Name": st.column_config.TextColumn("FO Name"),
 }
 for col in NUMERIC_COLS:
-    column_config[col] = st.column_config.NumberColumn(col, format="%.2f", disabled=False)
+    column_config[col] = st.column_config.NumberColumn(col, format="%.2f")
 
 st.data_editor(
     st.session_state.base_df,
+    key=editor_key,
     num_rows="dynamic",
     use_container_width=True,
     column_config=column_config,
-    key=editor_key,
 )
 
-working_df = apply_editor_delta(st.session_state.base_df, st.session_state.get(editor_key))
+editor_state = st.session_state.get(editor_key)
+working_df = apply_editor_delta(st.session_state.base_df, editor_state)
 
-if save_clicked:
-    st.session_state.base_df = working_df.copy()
-    st.session_state.editor_ver += 1
-    append_audit_log("Manual Save", f"{len(working_df)} rows saved")
-    st.success("ম্যানুয়াল পরিবর্তন সেভ হয়েছে।")
-    st.rerun()
+c_save1, c_save2, _ = st.columns([1.2, 1.2, 3])
+with c_save1:
+    if st.button("এডিট সংরক্ষণ করুন (Commit)", type="primary", use_container_width=True):
+        st.session_state.base_df = working_df.copy()
+        st.session_state.editor_ver += 1
+        append_audit_log("Commit Edits", f"{len(working_df)} rows saved")
+        st.success("এডিট সংরক্ষণ হয়েছে।")
+        st.rerun()
+with c_save2:
+    if st.button("নতুন খালি সারি যোগ করুন", use_container_width=True):
+        st.session_state.base_df = pd.concat([working_df, make_empty_df(1)], ignore_index=True)
+        st.session_state.editor_ver += 1
+        append_audit_log("Add Row", "Added 1 empty row")
+        st.rerun()
 
 for warn in validate_inputs(working_df):
     st.warning(warn)
 
-# --- Comparison & KPIs ---
+# --- Calculations ---
 comp = compute_comparison(working_df)
-
-c1, c2, c3, c4 = st.columns(4)
-for col_ui, metric, label in [
-    (c1, "Member", "সদস্য"),
-    (c2, "Borrower", "ঋণী"),
-    (c3, "Savings", "সঞ্চয়"),
-    (c4, "Loan", "ঋণস্থিতি"),
-]:
-    prev_s, curr_s = comp[f"{metric}_Prev"].sum(), comp[f"{metric}_Curr"].sum()
-    pct = (curr_s / prev_s * 100.00) if prev_s else 0.00
-    col_ui.metric(label, f"{curr_s:,.2f}", f"{curr_s - prev_s:+,.2f} ({pct:.2f}%)")
-
-st.subheader("২. পূর্বের ও বর্তমানের তুলনা, পার্থক্য ও অর্জনের হার")
-display_cols = [
-    "FO_Code", "FO_Name",
-    "Member_Prev", "Member_Curr", "Member_Diff", "Member_Ach_%",
-    "Borrower_Prev", "Borrower_Curr", "Borrower_Diff", "Borrower_Ach_%",
-    "Savings_Prev", "Savings_Curr", "Savings_Diff", "Savings_Ach_%",
-    "Loan_Prev", "Loan_Curr", "Loan_Diff", "Loan_Ach_%",
-    "OTR_Prev", "OTR_Curr", "OTR_Diff",
-    "PAR_Prev", "PAR_Curr", "PAR_Diff",
-]
-num_fmt = {c: "{:.2f}" for c in display_cols if c not in ("FO_Code", "FO_Name")}
-styled = (
-    comp[display_cols]
-    .style.format(num_fmt)
-    .map(color_pos_good, subset=["Member_Diff", "Borrower_Diff", "Savings_Diff", "Loan_Diff", "OTR_Diff"])
-    .map(color_neg_good, subset=["PAR_Diff"])
-)
-st.dataframe(styled, use_container_width=True, hide_index=True)
-
-st.subheader("৩. বকেয়ার পূর্বের ও বর্তমানের পার্থক্য ও অর্জনের হার")
-due_cols = ["FO_Code", "FO_Name", "Due_Prev", "Due_Curr", "Due_Diff", "Due_Ach_%"]
-due_df = comp[due_cols].copy()
-due_fmt = {c: "{:.2f}" for c in due_cols if c not in ("FO_Code", "FO_Name")}
-due_styled = due_df.style.format(due_fmt).map(color_neg_good, subset=["Due_Diff"])
-st.dataframe(due_styled, use_container_width=True, hide_index=True)
-
-st.subheader("৪. ML স্যুট (Risk Score + Dropout Alert + IsolationForest + LOF + KMeans + Ridge)")
 ml_df = run_ml_suite(comp)
-st.dataframe(
-    ml_df.style.format({
-        "OTR_Curr": "{:.2f}",
-        "PAR_Curr": "{:.2f}",
-        "Due_Curr": "{:.2f}",
-        "Loan_Diff": "{:.2f}",
-        "Savings_Diff": "{:.2f}",
-        "Risk_Score_0_100": "{:.2f}",
-        "Projected_Next_OTR": "{:.2f}",
-    }),
-    use_container_width=True,
-    hide_index=True,
+due_df = comp[["FO_Name", "Due_Prev", "Due_Curr", "Due_Diff", "PAR_Prev", "PAR_Curr", "PAR_Diff"]].copy()
+audit_df = pd.DataFrame(st.session_state.edit_audit_log) if st.session_state.edit_audit_log else pd.DataFrame(
+    columns=["Timestamp", "Branch", "Action", "Detail"]
 )
 
-st.subheader("৫. অসঙ্গতি অডিট (Consistency Audit)")
-for item in run_consistency_audit(comp):
-    st.markdown(item)
+# --- KPI Cards ---
+st.subheader(f"২. সারসংক্ষেপ — {st.session_state.active_branch}")
+k1, k2, k3, k4, k5, k6 = st.columns(6)
+k1.metric("সদস্য (বর্তমান)", f"{comp['Member_Curr'].sum():,.0f}", f"{comp['Member_Diff'].sum():+.0f}")
+k2.metric("ঋণী (বর্তমান)", f"{comp['Borrower_Curr'].sum():,.0f}", f"{comp['Borrower_Diff'].sum():+.0f}")
+k3.metric("সঞ্চয়", f"{comp['Savings_Curr'].sum():,.2f}", f"{comp['Savings_Diff'].sum():+,.2f}")
+k4.metric("ঋণস্থিতি", f"{comp['Loan_Curr'].sum():,.2f}", f"{comp['Loan_Diff'].sum():+,.2f}")
+k5.metric("বকেয়া (Due)", f"{comp['Due_Curr'].sum():,.2f}", f"{comp['Due_Diff'].sum():+,.2f}")
+k6.metric("গড় OTR / PAR", f"{comp['OTR_Curr'].mean():.2f}%", f"PAR {comp['PAR_Curr'].mean():.2f}%")
 
-st.subheader("৬. ভবিষ্যৎ করণীয় ও মিটিং ব্রিফ (LLM / AI)")
-st.markdown(generate_llm_advice(active_branch, comp, ml_df))
+# --- Tabs ---
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
+    "তুলনামূলক টেবিল",
+    "বকেয়া ও PAR বিশ্লেষণ",
+    "ML স্যুট (Risk/Anomaly/Cluster)",
+    "AI পরামর্শ ও অডিট",
+    "এক্সপোর্ট ও প্রশ্নোত্তর",
+])
 
-st.subheader("৭. Ask Your Sheet (প্রশ্নোত্তর) ও WhatsApp-ready রিপোর্ট")
-q_col, wa_col = st.columns([1, 1])
-with q_col:
-    user_q = st.text_input("ড্যাশবোর্ড সম্পর্কে প্রশ্ন করুন", placeholder="যেমন: কোন FO-এর বকেয়া সবচেয়ে বেশি বেড়েছে?")
-    if user_q:
-        st.info(answer_sheet_question(user_q, comp, ml_df))
-with wa_col:
-    wa_text = build_whatsapp_summary(active_branch, comp, ml_df)
-    st.text_area("WhatsApp-ready সারসংক্ষেপ", value=wa_text, height=220)
-    st.download_button(
-        "সারসংক্ষেপ ডাউনলোড (.txt)",
-        data=wa_text.encode("utf-8"),
-        file_name=f"{active_branch.replace(' ', '_')}_summary.txt",
-        mime="text/plain",
+with tab1:
+    pos_cols = [c for c in ["Member_Diff", "Borrower_Diff", "Savings_Diff", "Loan_Diff", "OTR_Diff"] if c in comp.columns]
+    neg_cols = [c for c in ["PAR_Diff"] if c in comp.columns]
+    styled_comp = (
+        comp.style
+        .format({c: "{:.2f}" for c in comp.select_dtypes(include=[np.number]).columns})
+        .map(color_pos_good, subset=pos_cols)
+        .map(color_neg_good, subset=neg_cols)
     )
+    st.dataframe(styled_comp, use_container_width=True, hide_index=True)
 
-# --- Export, Snapshot & Audit Log ---
-st.subheader("৮. এক্সপোর্ট, স্ন্যাপশট ও অডিট লগ")
-audit_df = pd.DataFrame(st.session_state.edit_audit_log or [{"Timestamp": "-", "Branch": active_branch, "Action": "None", "Detail": ""}])
-
-ex_col1, ex_col2 = st.columns(2)
-with ex_col1:
-    xlsx_bytes = build_excel_export(active_branch, working_df, comp[display_cols], due_df, ml_df, audit_df)
-    if xlsx_bytes:
-        st.download_button(
-            "মাল্টি-শিট Excel (.xlsx) ডাউনলোড",
-            data=xlsx_bytes,
-            file_name=f"{active_branch.replace(' ', '_')}_report.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        )
-    else:
-        st.caption("Excel এক্সপোর্টের জন্য `openpyxl` ইনস্টল করুন।")
-
-with ex_col2:
-    snap_payload = json.dumps({
-        "branch": active_branch,
-        "saved_at": datetime.now().isoformat(timespec="seconds"),
-        "rows": working_df.fillna(0.0).to_dict(orient="records"),
-        "audit_log": st.session_state.edit_audit_log,
-    }, ensure_ascii=False, indent=2)
-    st.download_button(
-        "স্ন্যাপশট সেভ করুন (.json)",
-        data=snap_payload.encode("utf-8"),
-        file_name=f"{active_branch.replace(' ', '_')}_snapshot.json",
-        mime="application/json",
+with tab2:
+    styled_due = (
+        due_df.style
+        .format({c: "{:.2f}" for c in due_df.select_dtypes(include=[np.number]).columns})
+        .map(color_neg_good, subset=["Due_Diff", "PAR_Diff"])
     )
+    st.dataframe(styled_due, use_container_width=True, hide_index=True)
 
-with st.expander("পরিবর্তনের অডিট লগ দেখুন"):
+with tab3:
+    styled_ml = ml_df.style.format(
+        {c: "{:.2f}" for c in ["OTR_Curr", "PAR_Curr", "Due_Curr", "Loan_Diff", "Savings_Diff", "Risk_Score_0_100", "Projected_Next_OTR"]}
+    )
+    st.dataframe(styled_ml, use_container_width=True, hide_index=True)
+
+with tab4:
+    st.markdown("### AI ফিল্ড-অফিসার ভিত্তিক পরামর্শ")
+    st.markdown(generate_llm_advice(st.session_state.active_branch, comp, ml_df))
+    st.divider()
+    st.markdown("### ডেটা সামঞ্জস্য অডিট")
+    for line in run_consistency_audit(comp):
+        st.markdown(line)
+    st.divider()
+    st.markdown("### এডিট অডিট লগ")
     st.dataframe(audit_df, use_container_width=True, hide_index=True)
-    if st.session_state.edit_audit_log:
-        if st.button("অডিট লগ মুছুন", key="clear_audit_log_btn"):
-            st.session_state.edit_audit_log = []
-            st.rerun()
+
+with tab5:
+    st.markdown("### WhatsApp সারসংক্ষেপ")
+    wa_text = build_whatsapp_summary(st.session_state.active_branch, comp, ml_df)
+    st.code(wa_text, language="text")
+
+    excel_bytes = build_excel_export(st.session_state.active_branch, working_df, comp, due_df, ml_df, audit_df)
+    if excel_bytes:
+        st.download_button(
+            "Excel রিপোর্ট ডাউনলোড (.xlsx)",
+            data=excel_bytes,
+            file_name=f"{st.session_state.active_branch.replace(' ', '_')}_Periodical_Progress.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+        )
+
+    st.divider()
+    st.markdown("### শিট নিয়ে প্রশ্ন করুন")
+    q = st.text_input("যেমন: সবচেয়ে বেশি বকেয়া কার? বা কোন FO-এর ঝুঁকি সবচেয়ে বেশি?")
+    if q:
+        st.info(answer_sheet_question(q, comp, ml_df))

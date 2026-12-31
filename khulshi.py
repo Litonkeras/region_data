@@ -27,11 +27,11 @@ NUMERIC_COLS = [
     "PAR_Prev", "PAR_Curr",
 ]
 
-REQUIRED_COLS = ["FO_Name"] + NUMERIC_COLS
+REQUIRED_COLS = ["FO_Code", "FO_Name"] + NUMERIC_COLS
 
 DEMO_ROWS = [
     {
-        "FO_Name": "Md Asadul Islam",
+        "FO_Code": "2061", "FO_Name": "Md Asadul Islam",
         "Member_Prev": 15.00, "Member_Curr": 16.00,
         "Borrower_Prev": 9.00, "Borrower_Curr": 10.00,
         "Savings_Prev": 156015.00, "Savings_Curr": 177343.00,
@@ -41,7 +41,7 @@ DEMO_ROWS = [
         "PAR_Prev": 0.00, "PAR_Curr": 0.00,
     },
     {
-        "FO_Name": "MD ABDUL KADER",
+        "FO_Code": "2171", "FO_Name": "MD ABDUL KADER",
         "Member_Prev": 147.00, "Member_Curr": 140.00,
         "Borrower_Prev": 92.00, "Borrower_Curr": 86.00,
         "Savings_Prev": 1411799.00, "Savings_Curr": 1286220.00,
@@ -51,7 +51,7 @@ DEMO_ROWS = [
         "PAR_Prev": 0.00, "PAR_Curr": 17.16,
     },
     {
-        "FO_Name": "MD JUEL RANA",
+        "FO_Code": "2926", "FO_Name": "MD JUEL RANA",
         "Member_Prev": 266.00, "Member_Curr": 266.00,
         "Borrower_Prev": 167.00, "Borrower_Curr": 170.00,
         "Savings_Prev": 4315236.00, "Savings_Curr": 4510651.00,
@@ -66,7 +66,7 @@ DEMO_ROWS = [
 def make_empty_df(rows: int = 3) -> pd.DataFrame:
     data = []
     for _ in range(rows):
-        row = {"FO_Name": ""}
+        row = {"FO_Code": "", "FO_Name": ""}
         for col in NUMERIC_COLS:
             row[col] = np.nan
         data.append(row)
@@ -79,8 +79,9 @@ def enforce_dtypes(df: pd.DataFrame) -> pd.DataFrame:
     d = df.copy()
     for col in REQUIRED_COLS:
         if col not in d.columns:
-            d[col] = "" if col == "FO_Name" else np.nan
+            d[col] = "" if col in ("FO_Code", "FO_Name") else np.nan
     d = d[REQUIRED_COLS].reset_index(drop=True)
+    d["FO_Code"] = d["FO_Code"].fillna("").astype(str)
     d["FO_Name"] = d["FO_Name"].fillna("").astype(str)
     for col in NUMERIC_COLS:
         d[col] = pd.to_numeric(d[col], errors="coerce").astype("float64")
@@ -113,6 +114,7 @@ def cells_to_record(cells: list[str]) -> dict | None:
         due_prev = clean_num(cells[22]) if len(cells) > 22 else 0.00
         due_curr = clean_num(cells[26]) if len(cells) > 26 else 0.00
         return {
+            "FO_Code": cells[1],
             "FO_Name": cells[2],
             "Member_Prev": clean_num(cells[3]),
             "Member_Curr": clean_num(cells[4]),
@@ -171,6 +173,7 @@ def map_dataframe_columns(df: pd.DataFrame) -> pd.DataFrame:
         return pd.Series(["" if is_str else default] * len(df))
 
     return pd.DataFrame({
+        "FO_Code": pick(["fo_code", "field officer code", "code"], "", True).astype(str),
         "FO_Name": pick(["fo_name", "field officer name", "staff", "name"], "", True).astype(str),
         "Member_Prev": pick(["member_prev", "member prev", "prev member"]).map(clean_num),
         "Member_Curr": pick(["member_curr", "member curr", "member balance"]).map(clean_num),
@@ -327,7 +330,7 @@ def apply_editor_delta(base_df: pd.DataFrame, editor_state: dict | None) -> pd.D
     if added_rows:
         new_recs = []
         for row in added_rows:
-            rec = {c: ("" if c == "FO_Name" else np.nan) for c in REQUIRED_COLS}
+            rec = {c: ("" if c in ("FO_Code", "FO_Name") else np.nan) for c in REQUIRED_COLS}
             if isinstance(row, dict):
                 for col, val in row.items():
                     if col in NUMERIC_COLS:
@@ -357,6 +360,11 @@ def append_audit_log(action: str, detail: str = ""):
 
 def validate_inputs(df: pd.DataFrame) -> list[str]:
     warnings = []
+    codes = [c.strip() for c in df["FO_Code"].astype(str) if c.strip()]
+    dups = sorted({c for c in codes if codes.count(c) > 1})
+    if dups:
+        warnings.append(f"⚠️ ডুপ্লিকেট FO Code পাওয়া গেছে: {', '.join(dups)}")
+
     for col in ("OTR_Prev", "OTR_Curr", "PAR_Prev", "PAR_Curr"):
         vals = pd.to_numeric(df[col], errors="coerce").dropna()
         bad = vals[(vals < 0) | (vals > 100)]
@@ -384,7 +392,7 @@ def has_meaningful_data(comp: pd.DataFrame) -> bool:
 
 
 def run_ml_suite(comp: pd.DataFrame) -> pd.DataFrame:
-    res = comp[["FO_Name", "OTR_Curr", "PAR_Curr", "Due_Curr", "Loan_Diff", "Savings_Diff"]].copy()
+    res = comp[["FO_Code", "FO_Name", "OTR_Curr", "PAR_Curr", "Due_Curr", "Loan_Diff", "Savings_Diff"]].copy()
     n = len(res)
 
     inactive_mask = (
@@ -440,7 +448,7 @@ def run_consistency_audit(comp: pd.DataFrame) -> list[str]:
 
     findings = []
     for _, r in comp.iterrows():
-        label = r["FO_Name"] or "অজ্ঞাত FO"
+        label = r["FO_Name"] or r["FO_Code"] or "অজ্ঞাত FO"
         if r["Loan_Diff"] > 0 and r["Savings_Diff"] < 0:
             findings.append(f"⚠️ **{label}**: ঋণস্থিতি বেড়েছে (`{r['Loan_Diff']:+.2f}`), কিন্তু সঞ্চয় কমেছে (`{r['Savings_Diff']:+.2f}`)।")
         if r["OTR_Curr"] >= 95 and r["Due_Diff"] > 0:
@@ -464,7 +472,7 @@ def build_whatsapp_summary(branch_name: str, comp: pd.DataFrame, ml_df: pd.DataF
     top_risk = ml_df.sort_values("Risk_Score_0_100", ascending=False).head(2)
 
     risk_lines = [
-        f"• {row['FO_Name'] or 'অজ্ঞাত FO'}: Risk {row['Risk_Score_0_100']:.2f}/100 ({row['Anomaly_Status']})"
+        f"• {row['FO_Name'] or row['FO_Code']}: Risk {row['Risk_Score_0_100']:.2f}/100 ({row['Anomaly_Status']})"
         for _, row in top_risk.iterrows()
     ]
     return (
@@ -492,16 +500,16 @@ def answer_sheet_question(question: str, comp: pd.DataFrame, ml_df: pd.DataFrame
     )
     if any(k in q for k in ("বকেয়া", "due")):
         row = merged.sort_values("Due_Diff", ascending=False).iloc[0]
-        return f"বকেয়ার পরিবর্তন সবচেয়ে বেশি **{row['FO_Name'] or 'অজ্ঞাত FO'}**-এর (`{row['Due_Diff']:+.2f}`, বর্তমান `{row['Due_Curr']:.2f}`)।"
+        return f"বকেয়ার পরিবর্তন সবচেয়ে বেশি **{row['FO_Name'] or row['FO_Code']}**-এর (`{row['Due_Diff']:+.2f}`, বর্তমান `{row['Due_Curr']:.2f}`)।"
     if any(k in q for k in ("ঝুঁকি", "risk", "ভিজিট", "par")):
         row = merged.sort_values("Risk_Score_0_100", ascending=False).iloc[0]
-        return f"সবচেয়ে বেশি ঝুঁকিতে আছেন **{row['FO_Name'] or 'অজ্ঞাত FO'}** (Risk Score: `{row['Risk_Score_0_100']:.2f}/100`, PAR: `{row['PAR_Curr']:.2f}%`)।"
+        return f"সবচেয়ে বেশি ঝুঁকিতে আছেন **{row['FO_Name'] or row['FO_Code']}** (Risk Score: `{row['Risk_Score_0_100']:.2f}/100`, PAR: `{row['PAR_Curr']:.2f}%`)।"
     if any(k in q for k in ("সঞ্চয়", "savings")):
         row = merged.sort_values("Savings_Diff", ascending=False).iloc[0]
-        return f"সঞ্চয়ে সবচেয়ে বেশি প্রবৃদ্ধি **{row['FO_Name'] or 'অজ্ঞাত FO'}**-এর (`{row['Savings_Diff']:+.2f}`)।"
+        return f"সঞ্চয়ে সবচেয়ে বেশি প্রবৃদ্ধি **{row['FO_Name'] or row['FO_Code']}**-এর (`{row['Savings_Diff']:+.2f}`)।"
     if any(k in q for k in ("otr", "পরের মাস", "প্রক্ষেপণ")):
         row = merged.sort_values("Projected_Next_OTR", ascending=True).iloc[0]
-        return f"প্রক্ষেপিত পরবর্তী OTR সবচেয়ে কম **{row['FO_Name'] or 'অজ্ঞাত FO'}**-এর (`{row['Projected_Next_OTR']:.2f}%`)।"
+        return f"প্রক্ষেপিত পরবর্তী OTR সবচেয়ে কম **{row['FO_Name'] or row['FO_Code']}**-এর (`{row['Projected_Next_OTR']:.2f}%`)।"
     return f"মোট সদস্য `{comp['Member_Curr'].sum():.0f}`, মোট বকেয়া `{comp['Due_Curr'].sum():.2f}`, গড় OTR `{comp['OTR_Curr'].mean():.2f}%`।"
 
 
@@ -524,8 +532,8 @@ def generate_llm_advice(branch_name: str, comp: pd.DataFrame, ml_df: pd.DataFram
 
     header_lines = [
         f"**মিটিং ব্রিফ — {branch_name}:** গড় PAR `{avg_par:.2f}%`, মোট বকেয়া পরিবর্তন `{total_due_diff:+,.2f}`। "
-        f"প্রথম ফোকাস: **{top_par['FO_Name'] or 'অজ্ঞাত FO'}** (PAR `{top_par['PAR_Curr']:.2f}%`), "
-        f"বকেয়া বৃদ্ধিতে শীর্ষে **{top_due['FO_Name'] or 'অজ্ঞাত FO'}** (`{top_due['Due_Diff']:+,.2f}`)।",
+        f"প্রথম ফোকাস: **{top_par['FO_Name'] or top_par['FO_Code']}** (PAR `{top_par['PAR_Curr']:.2f}%`), "
+        f"বকেয়া বৃদ্ধিতে শীর্ষে **{top_due['FO_Name'] or top_due['FO_Code']}** (`{top_due['Due_Diff']:+,.2f}`)।",
         "",
     ]
 
@@ -535,7 +543,7 @@ def generate_llm_advice(branch_name: str, comp: pd.DataFrame, ml_df: pd.DataFram
             from openai import OpenAI
             client = OpenAI(api_key=api_key)
             summary_rows = "\n".join(
-                f"- {r['FO_Name']}: Risk {r['Risk_Score_0_100']:.2f}, PAR {r['PAR_Curr']:.2f}%, "
+                f"- {r['FO_Name']} ({r['FO_Code']}): Risk {r['Risk_Score_0_100']:.2f}, PAR {r['PAR_Curr']:.2f}%, "
                 f"DueCurr {r['Due_Curr']:.2f}, DueDiff {r['Due_Diff']:+.2f}, MemDiff {r['Member_Diff']:+.0f}, "
                 f"BorDiff {r['Borrower_Diff']:+.0f}, SavDiff {r['Savings_Diff']:+.2f}, LoanDiff {r['Loan_Diff']:+.2f}, "
                 f"OTR {r['OTR_Curr']:.2f} (Proj {r['Projected_Next_OTR']:.2f}), Cluster {r['Cluster_Group']}"
@@ -567,7 +575,7 @@ def generate_llm_advice(branch_name: str, comp: pd.DataFrame, ml_df: pd.DataFram
     advice_lines = []
 
     for _, r in merged_sorted.iterrows():
-        name = r["FO_Name"] or "অজ্ঞাত FO"
+        name = r["FO_Name"] or r["FO_Code"] or "অজ্ঞাত FO"
         par = float(r["PAR_Curr"])
         due_curr = float(r["Due_Curr"])
         due_diff = float(r["Due_Diff"])
@@ -822,6 +830,7 @@ st.subheader("১. ডেটা ইনপুট ও সরাসরি এডি
 editor_key = f"fo_editor_{st.session_state.editor_ver}"
 
 column_config = {
+    "FO_Code": st.column_config.TextColumn("FO Code"),
     "FO_Name": st.column_config.TextColumn("FO Name"),
 }
 for col in NUMERIC_COLS:
@@ -859,7 +868,7 @@ for warn in validate_inputs(working_df):
 # --- Calculations ---
 comp = compute_comparison(working_df)
 ml_df = run_ml_suite(comp)
-due_df = comp[["FO_Name", "Due_Prev", "Due_Curr", "Due_Diff", "PAR_Prev", "PAR_Curr", "PAR_Diff"]].copy()
+due_df = comp[["FO_Code", "FO_Name", "Due_Prev", "Due_Curr", "Due_Diff", "PAR_Prev", "PAR_Curr", "PAR_Diff"]].copy()
 audit_df = pd.DataFrame(st.session_state.edit_audit_log) if st.session_state.edit_audit_log else pd.DataFrame(
     columns=["Timestamp", "Branch", "Action", "Detail"]
 )

@@ -17,7 +17,7 @@ import plotly.express as px
 # Page Configuration & Styling
 # ---------------------------------------------------------
 st.set_page_config(
-    page_title="খুলশী রিজিওন | Jul-26–Jul-29 ড্যাশবোর্ড",
+    page_title="খুলশী রিজিওন | Jan-26–Dec-29 ড্যাশবোর্ড",
     page_icon="📊",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -113,8 +113,8 @@ BN_MONTH_MAP = {
 BN_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
 
 
-def build_fiscal_months(start_year=2026, start_month=7, end_year=2029, end_month=7):
-    """Jul-26 থেকে Jul-29 পর্যন্ত মাসের লেবেল ও তারিখ ম্যাপ তৈরি করে।"""
+def build_fiscal_months(start_year=2026, start_month=1, end_year=2029, end_month=12):
+    """Jan-26 থেকে Dec-29 পর্যন্ত মাসের লেবেল ও তারিখ ম্যাপ তৈরি করে।"""
     dates = pd.date_range(
         start=datetime(start_year, start_month, 1),
         end=datetime(end_year, end_month, 1),
@@ -124,7 +124,24 @@ def build_fiscal_months(start_year=2026, start_month=7, end_year=2029, end_month
     return list(dates), label_to_date
 
 
-RANGE_DATES, RANGE_LABEL_TO_DATE = build_fiscal_months()
+RANGE_DATES, RANGE_LABEL_TO_DATE = build_fiscal_months(2026, 1, 2029, 12)
+RANGE_LABELS = [dt.strftime("%b-%y") for dt in RANGE_DATES]
+
+
+def get_dropdown_months(db_months):
+    """Jan-26..Dec-29 সব মাস রাখে; বাইরে কোনো মাস থাকলে তারিখ অনুযায়ী যুক্ত করে।"""
+    merged = list(dict.fromkeys(RANGE_LABELS + list(db_months or [])))
+    return sorted(
+        merged,
+        key=lambda lbl: RANGE_LABEL_TO_DATE.get(lbl, datetime(2099, 12, 1)),
+    )
+
+
+def safe_index(options, value, fallback=0):
+    try:
+        return options.index(value)
+    except ValueError:
+        return min(max(fallback, 0), len(options) - 1)
 
 
 def parse_bangla_month_text(text):
@@ -140,7 +157,7 @@ def parse_bangla_month_text(text):
 
 
 def normalize_month_label_and_date(raw_month, raw_date=None, fallback_idx=0):
-    """ইনপুট মাস/তারিখকে Jul-26 .. Jul-29 ফরম্যাটে স্বাভাবিকীকরণ করে।"""
+    """ইনপুট মাস/তারিখকে Jan-26 .. Dec-29 ফরম্যাটে স্বাভাবিকীকরণ করে।"""
     if isinstance(raw_date, (datetime, pd.Timestamp)):
         dt = pd.Timestamp(raw_date).to_pydatetime().replace(day=1)
         return dt.strftime("%b-%y"), dt
@@ -575,8 +592,8 @@ with st.sidebar:
 st.markdown(
     """
     <div class="main-header">
-        <h1>📊 খুলশী রিজিওন | পারফরম্যান্স ড্যাশবোর্ড (Jul-26 – Jul-29)</h1>
-        <p>মাসিক ও ব্রাঞ্চ-ভিত্তিক বিশ্লেষণ, নিরাপদ ডেটাবেস সংরক্ষণ ও এডিট সুবিধা (৩৭ মাসের সময়সীমা)</p>
+        <h1>📊 খুলশী রিজিওন | পারফরম্যান্স ড্যাশবোর্ড (Jan-26 – Dec-29)</h1>
+        <p>মাসিক ও ব্রাঞ্চ-ভিত্তিক বিশ্লেষণ, নিরাপদ ডেটাবেস সংরক্ষণ ও এডিট সুবিধা (৪৮ মাসের সময়সীমা)</p>
     </div>
     """,
     unsafe_allow_html=True,
@@ -588,7 +605,7 @@ if not has_db_data():
         ### শুরু করার নিয়ম:
 
         1. বাম পাশের সাইডবার থেকে আপনার **`00 Khulshi Region July26-June27_Report_Dashboard.xlsx`** ফাইলটি আপলোড করুন।
-        2. ডেটা **SQLite ডেটাবেসে** সংরক্ষিত থাকবে; পরের বার নতুন ফাইল আপলোড করলে **Safe Merge** মোড আপনার আগের এডিটগুলো সুরক্ষিত রাখবে এবং মাসগুলো **Jul-26 থেকে Jul-29** রেঞ্জে সাজানো থাকবে।
+        2. ডেটা **SQLite ডেটাবেসে** সংরক্ষিত থাকবে; ড্রপডাউনে **Jan-26 থেকে Dec-29** পর্যন্ত সব মাস পাওয়া যাবে।
         3. **ডাটা টেবিল** ট্যাব থেকে কিবোর্ড (টেবিল এডিট) বা মোবাইল (ফর্ম এডিট) দিয়ে সরাসরি ডেটা পরিবর্তন করতে পারবেন।
         """
     )
@@ -597,17 +614,18 @@ if not has_db_data():
 df_branch, df_monthly, ordered_months, metrics, targets = load_from_db()
 
 active_months = df_monthly.loc[df_monthly["Outstanding"].fillna(0) > 0, "Month"].tolist() or ordered_months
-default_latest = active_months[-1]
-default_prev = active_months[-2] if len(active_months) >= 2 else active_months[0]
+default_latest = active_months[-1] if active_months else "Dec-29"
+default_prev = active_months[-2] if len(active_months) >= 2 else "Jan-26"
+dropdown_months = get_dropdown_months(ordered_months)
+all_branches = sorted(df_branch["Branch"].unique().tolist())
 
 with st.sidebar:
     st.markdown("### 🎛️ ড্যাশবোর্ড ফিল্টার")
     selected_month_kpi = st.selectbox(
         "সারাংশ ও KPI এর জন্য মাস",
-        options=ordered_months,
-        index=ordered_months.index(default_latest),
+        options=dropdown_months,
+        index=safe_index(dropdown_months, default_latest),
     )
-    all_branches = sorted(df_branch["Branch"].unique().tolist())
 
 # ---------------------------------------------------------
 # Tabs
@@ -615,14 +633,17 @@ with st.sidebar:
 tab_overview, tab_compare, tab_trends, tab_branch, tab_raw = st.tabs([
     "📌 একনজরে (Overview)",
     "⚖️ ২টি মাসের তুলনা",
-    "📈 ট্রেন্ড চার্ট (Jul-26–Jul-29)",
+    "📈 ট্রেন্ড চার্ট (Jan-26–Dec-29)",
     "🏢 ব্রাঞ্চ বিশ্লেষণ",
     "📋 ডাটা টেবিল ও এডিট",
 ])
 
 with tab_overview:
-    row_sel = df_monthly[df_monthly["Month"] == selected_month_kpi].iloc[0]
+    sel_rows = df_monthly[df_monthly["Month"] == selected_month_kpi]
+    row_sel = sel_rows.iloc[0] if not sel_rows.empty else pd.Series(dtype=float)
     st.subheader(f"{selected_month_kpi} মাসের মূল সূচকসমূহ (Region Total / Weighted Avg)")
+    if sel_rows.empty:
+        st.info(f"{selected_month_kpi} মাসের কোনো ডেটা এখনো সংরক্ষিত নেই। 'ডাটা টেবিল ও এডিট' ট্যাব থেকে যুক্ত করতে পারেন।")
     st.caption("OTR ও PAR সম্ভব হলে Outstanding-weighted average হিসেবে গণনা করা হয়েছে; বেস না থাকলে সাধারণ গড়।")
 
     kpi_cols = st.columns(4)
@@ -665,15 +686,17 @@ with tab_compare:
     st.subheader("যেকোনো ২টি মাসের তুলনামূলক বিশ্লেষণ")
     c1, c2, c3 = st.columns([1.2, 1.2, 1.4])
     with c1:
-        month_1 = st.selectbox("১ম মাস নির্বাচন করুন (Base Month)", options=ordered_months, index=ordered_months.index(default_prev), key="comp_m1")
+        month_1 = st.selectbox("১ম মাস নির্বাচন করুন (Base Month)", options=dropdown_months, index=safe_index(dropdown_months, default_prev), key="comp_m1")
     with c2:
-        month_2 = st.selectbox("২য় মাস নির্বাচন করুন (Compare Month)", options=ordered_months, index=ordered_months.index(default_latest), key="comp_m2")
+        month_2 = st.selectbox("২য় মাস নির্বাচন করুন (Compare Month)", options=dropdown_months, index=safe_index(dropdown_months, default_latest), key="comp_m2")
     with c3:
         branch_filter = st.selectbox("ব্রাঞ্চ নির্বাচন করুন", options=["সকল ব্রাঞ্চ (Region Total)"] + all_branches, index=0, key="comp_branch")
 
     if branch_filter == "সকল ব্রাঞ্চ (Region Total)":
-        data_m1 = df_monthly[df_monthly["Month"] == month_1].iloc[0]
-        data_m2 = df_monthly[df_monthly["Month"] == month_2].iloc[0]
+        m1_rows = df_monthly[df_monthly["Month"] == month_1]
+        m2_rows = df_monthly[df_monthly["Month"] == month_2]
+        data_m1 = m1_rows.iloc[0] if not m1_rows.empty else pd.Series(dtype=float)
+        data_m2 = m2_rows.iloc[0] if not m2_rows.empty else pd.Series(dtype=float)
     else:
         b_m1 = df_branch[(df_branch["Month"] == month_1) & (df_branch["Branch"] == branch_filter)]
         b_m2 = df_branch[(df_branch["Month"] == month_2) & (df_branch["Branch"] == branch_filter)]
@@ -719,14 +742,14 @@ with tab_compare:
     )
 
 with tab_trends:
-    st.subheader("ট্রেন্ড চার্ট (Jul-26 থেকে Jul-29)")
+    st.subheader("ট্রেন্ড চার্ট (Jan-26 থেকে Dec-29)")
     trend_metric = st.selectbox("যে সূচকের ট্রেন্ড দেখতে চান:", options=metrics, index=metrics.index("Outstanding") if "Outstanding" in metrics else 0)
     fig = px.line(
         df_monthly,
         x="Month",
         y=trend_metric,
         markers=True,
-        title=f"{trend_metric} — গতিপ্রকৃতি (Jul-26 থেকে Jul-29)",
+        title=f"{trend_metric} — গতিপ্রকৃতি",
         template="plotly_white",
     )
     fig.update_traces(line=dict(width=3, color="#1e3a8a"), marker=dict(size=8, color="#0ea5e9"))
@@ -738,19 +761,23 @@ with tab_trends:
 with tab_branch:
     st.subheader(f"ব্রাঞ্চ-ভিত্তিক তুলনা ({selected_month_kpi})")
     br_metric = st.selectbox("ব্রাঞ্চ তুলনার সূচক:", options=metrics, index=metrics.index("Outstanding") if "Outstanding" in metrics else 0, key="br_metric_sel")
-    df_b_sel = df_branch[df_branch["Month"] == selected_month_kpi].copy().sort_values(br_metric, ascending=False)
-    fig_br = px.bar(
-        df_b_sel,
-        x="Branch",
-        y=br_metric,
-        text_auto=".2s" if br_metric not in PERCENT_METRICS else ".2f",
-        color="Branch",
-        title=f"{selected_month_kpi} মাসে ব্রাঞ্চ অনুযায়ী {br_metric}",
-        template="plotly_white",
-    )
-    fig_br.update_layout(showlegend=False, height=400, xaxis_title="ব্রাঞ্চ", yaxis_title=br_metric)
-    st.plotly_chart(fig_br, use_container_width=True)
-    st.dataframe(df_b_sel[["Branch"] + metrics], use_container_width=True, hide_index=True)
+    df_b_sel = df_branch[df_branch["Month"] == selected_month_kpi].copy()
+    if df_b_sel.empty:
+        st.info(f"{selected_month_kpi} মাসের কোনো ব্রাঞ্চ ডেটা পাওয়া যায়নি।")
+    else:
+        df_b_sel = df_b_sel.sort_values(br_metric, ascending=False)
+        fig_br = px.bar(
+            df_b_sel,
+            x="Branch",
+            y=br_metric,
+            text_auto=".2s" if br_metric not in PERCENT_METRICS else ".2f",
+            color="Branch",
+            title=f"{selected_month_kpi} মাসে ব্রাঞ্চ অনুযায়ী {br_metric}",
+            template="plotly_white",
+        )
+        fig_br.update_layout(showlegend=False, height=400, xaxis_title="ব্রাঞ্চ", yaxis_title=br_metric)
+        st.plotly_chart(fig_br, use_container_width=True)
+        st.dataframe(df_b_sel[["Branch"] + metrics], use_container_width=True, hide_index=True)
 
 with tab_raw:
     st.subheader("সম্পূর্ণ ডেটা টেবিল ও এডিট (কিবোর্ড ও মোবাইল)")
@@ -763,12 +790,19 @@ with tab_raw:
 
     if edit_mode == "keyboard":
         c_m, c_b = st.columns(2)
-        edit_month = c_m.selectbox("মাস নির্বাচন করুন", options=ordered_months, index=ordered_months.index(selected_month_kpi), key="edit_m_sel")
+        edit_month = c_m.selectbox("মাস নির্বাচন করুন", options=dropdown_months, index=safe_index(dropdown_months, selected_month_kpi), key="edit_m_sel")
         filter_br_raw = c_b.multiselect("ব্রাঞ্চ ফিল্টার", options=all_branches, default=all_branches, key="edit_br_multi")
 
         df_edit_src = df_branch[
             (df_branch["Month"] == edit_month) & (df_branch["Branch"].isin(filter_br_raw))
         ][["Month", "MonthDate", "Branch"] + metrics].copy()
+
+        if df_edit_src.empty and all_branches:
+            m_dt = RANGE_LABEL_TO_DATE.get(edit_month, datetime(2027, 1, 1))
+            df_edit_src = pd.DataFrame([
+                {"Month": edit_month, "MonthDate": m_dt, "Branch": br, **{m: np.nan for m in metrics}}
+                for br in filter_br_raw
+            ])
 
         ed_ver = st.session_state.get(f"ed_ver_{edit_month}", 0)
         edited_df = st.data_editor(
@@ -790,7 +824,7 @@ with tab_raw:
             st.rerun()
     else:
         c_m, c_b = st.columns(2)
-        m_mob = c_m.selectbox("মাস", options=ordered_months, index=ordered_months.index(selected_month_kpi), key="mob_m")
+        m_mob = c_m.selectbox("মাস", options=dropdown_months, index=safe_index(dropdown_months, selected_month_kpi), key="mob_m")
         b_mob = c_b.selectbox("ব্রাঞ্চ", options=all_branches, key="mob_b")
 
         cur_row = df_branch[(df_branch["Month"] == m_mob) & (df_branch["Branch"] == b_mob)]
@@ -833,6 +867,6 @@ with tab_raw:
     st.download_button(
         label="📥 সম্পূর্ণ ডেটা CSV হিসেবে ডাউনলোড করুন",
         data=df_branch.drop(columns=["MonthDate"]).to_csv(index=False).encode("utf-8-sig"),
-        file_name="khulshi_jul26_jul29_data.csv",
+        file_name="khulshi_jan26_dec29_data.csv",
         mime="text/csv",
     )

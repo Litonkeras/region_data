@@ -731,6 +731,8 @@ with tab_compare:
             args=(dropdown_months, default_prev, default_latest, data_sig),
         )
 
+    only_populated = st.checkbox("শুধু ডেটা থাকা কম্পোনেন্ট দেখান", value=False, key="comp_only_populated")
+
     if branch_filter == "সকল ব্রাঞ্চ (Region Total)":
         m1_rows = df_monthly[df_monthly["Month"] == month_1]
         m2_rows = df_monthly[df_monthly["Month"] == month_2]
@@ -746,18 +748,36 @@ with tab_compare:
     for m in metrics:
         v1 = to_float(data_m1.get(m, np.nan))
         v2 = to_float(data_m2.get(m, np.nan))
-        diff = (v2 - v1) if (not np.isnan(v1) and not np.isnan(v2)) else np.nan
-        if not np.isnan(diff) and not np.isnan(v1) and v1 != 0:
-            pct_str = f"{(diff / abs(v1)) * 100:+.2f}%"
-        elif m in PERCENT_METRICS and not np.isnan(diff):
-            pct_str = f"{diff:+.2f} pp"
+        has_v1 = not np.isnan(v1)
+        has_v2 = not np.isnan(v2)
+
+        if only_populated and not (has_v1 or has_v2):
+            continue
+
+        if has_v1 and has_v2:
+            diff = v2 - v1
+            if v1 != 0:
+                pct_str = f"{(diff / abs(v1)) * 100:+.2f}%"
+            elif m in PERCENT_METRICS:
+                pct_str = f"{diff:+.2f} pp"
+            else:
+                pct_str = "নতুন" if v2 != 0 else "—"
+        elif has_v2 and not has_v1:
+            diff = v2
+            pct_str = "নতুন (Base ফাঁকা)"
+        elif has_v1 and not has_v2:
+            diff = -v1
+            pct_str = "নেই (Compare ফাঁকা)"
         else:
+            diff = np.nan
             pct_str = "—"
 
-        diff_str = (
-            f"{diff:+.2f}%" if (m in PERCENT_METRICS and not np.isnan(diff))
-            else (f"{diff:+,.0f}" if not np.isnan(diff) else "—")
-        )
+        if np.isnan(diff):
+            diff_str = "—"
+        elif m in PERCENT_METRICS:
+            diff_str = f"{diff:+.2f}%"
+        else:
+            diff_str = f"{diff:+,.0f}"
 
         comp_rows.append({
             "কম্পোনেন্ট (Metric)": m,
@@ -769,15 +789,19 @@ with tab_compare:
         })
 
     df_comp = pd.DataFrame(comp_rows)
-    st.caption("সবুজ রঙ = ইতিবাচক পরিবর্তন (উন্নতি) | লাল রঙ = নেতিবাচক পরিবর্তন (সতর্কতা)।")
-    st.dataframe(style_comparison_df(df_comp), use_container_width=True, hide_index=True, height=580)
+    st.caption("সবুজ রঙ = ইতিবাচক পরিবর্তন (উন্নতি) | লাল রঙ = নেতিবাচক পরিবর্তন (সতর্কতা)। যেকোনো এক মাসে ডেটা থাকলেও তুলনা দেখানো হয়।")
+    if df_comp.empty:
+        st.info("নির্বাচিত শর্তে কোনো কম্পোনেন্টের ডেটা পাওয়া যায়নি।")
+    else:
+        st.dataframe(style_comparison_df(df_comp), use_container_width=True, hide_index=True, height=580)
 
-    csv_export = df_comp.drop(columns=["_raw_diff"]).to_csv(index=False).encode("utf-8-sig")
+    csv_export = df_comp.drop(columns=["_raw_diff"]).to_csv(index=False).encode("utf-8-sig") if not df_comp.empty else b""
     st.download_button(
         label="📥 তুলনামূলক টেবিল CSV হিসেবে ডাউনলোড করুন",
         data=csv_export,
         file_name=f"comparison_{month_1}_vs_{month_2}.csv",
         mime="text/csv",
+        disabled=df_comp.empty,
     )
 
 with tab_trends:

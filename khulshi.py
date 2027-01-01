@@ -144,6 +144,25 @@ def safe_index(options, value, fallback=0):
         return min(max(fallback, 0), len(options) - 1)
 
 
+def sync_compare_months(options, prev_default, latest_default, data_sig=""):
+    """Compare ড্রপডাউনের session_state বৈধ রাখে এবং নতুন ডেটা এলে সিঙ্ক করে।"""
+    if not options:
+        return
+    prev_val = prev_default if prev_default in options else options[0]
+    latest_val = latest_default if latest_default in options else options[-1]
+
+    if st.session_state.get("comp_data_sig") != data_sig:
+        st.session_state["comp_data_sig"] = data_sig
+        st.session_state["comp_m1"] = prev_val
+        st.session_state["comp_m2"] = latest_val
+        return
+
+    if "comp_m1" not in st.session_state or st.session_state["comp_m1"] not in options:
+        st.session_state["comp_m1"] = prev_val
+    if "comp_m2" not in st.session_state or st.session_state["comp_m2"] not in options:
+        st.session_state["comp_m2"] = latest_val
+
+
 def parse_bangla_month_text(text):
     cleaned = text.translate(BN_DIGITS).strip()
     for bn_name, m_num in BN_MONTH_MAP.items():
@@ -584,6 +603,9 @@ with st.sidebar:
     if st.button("🗑️ সব ডেটা মুছে ফেলুন", type="secondary", use_container_width=True, disabled=not confirm_delete):
         delete_all_data()
         st.session_state.pop("last_imported_sig", None)
+        st.session_state.pop("comp_data_sig", None)
+        st.session_state.pop("comp_m1", None)
+        st.session_state.pop("comp_m2", None)
         st.rerun()
 
 # ---------------------------------------------------------
@@ -618,6 +640,7 @@ default_latest = active_months[-1] if active_months else "Dec-29"
 default_prev = active_months[-2] if len(active_months) >= 2 else "Jan-26"
 dropdown_months = get_dropdown_months(ordered_months)
 all_branches = sorted(df_branch["Branch"].unique().tolist())
+data_sig = f"{len(df_branch)}|{','.join(ordered_months)}|{default_prev}|{default_latest}"
 
 with st.sidebar:
     st.markdown("### 🎛️ ড্যাশবোর্ড ফিল্টার")
@@ -684,13 +707,22 @@ with tab_overview:
 
 with tab_compare:
     st.subheader("যেকোনো ২টি মাসের তুলনামূলক বিশ্লেষণ")
-    c1, c2, c3 = st.columns([1.2, 1.2, 1.4])
+    sync_compare_months(dropdown_months, default_prev, default_latest, data_sig=data_sig)
+
+    c1, c2, c3, c4 = st.columns([1.15, 1.15, 1.3, 0.55])
     with c1:
-        month_1 = st.selectbox("১ম মাস নির্বাচন করুন (Base Month)", options=dropdown_months, index=safe_index(dropdown_months, default_prev), key="comp_m1")
+        month_1 = st.selectbox("১ম মাস নির্বাচন করুন (Base Month)", options=dropdown_months, key="comp_m1")
     with c2:
-        month_2 = st.selectbox("২য় মাস নির্বাচন করুন (Compare Month)", options=dropdown_months, index=safe_index(dropdown_months, default_latest), key="comp_m2")
+        month_2 = st.selectbox("২য় মাস নির্বাচন করুন (Compare Month)", options=dropdown_months, key="comp_m2")
     with c3:
         branch_filter = st.selectbox("ব্রাঞ্চ নির্বাচন করুন", options=["সকল ব্রাঞ্চ (Region Total)"] + all_branches, index=0, key="comp_branch")
+    with c4:
+        st.write("")
+        st.write("")
+        if st.button("↺ রিসেট", key="reset_comp_months"):
+            st.session_state["comp_m1"] = default_prev if default_prev in dropdown_months else dropdown_months[0]
+            st.session_state["comp_m2"] = default_latest if default_latest in dropdown_months else dropdown_months[-1]
+            st.rerun()
 
     if branch_filter == "সকল ব্রাঞ্চ (Region Total)":
         m1_rows = df_monthly[df_monthly["Month"] == month_1]

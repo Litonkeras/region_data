@@ -163,6 +163,13 @@ def sync_compare_months(options, prev_default, latest_default, data_sig=""):
         st.session_state["comp_m2"] = latest_val
 
 
+def reset_compare_months(options, prev_default, latest_default, data_sig):
+    """on_click কলব্যাক: widget রেন্ডার হওয়ার আগেই Compare মাস রিসেট করে।"""
+    st.session_state["comp_data_sig"] = data_sig
+    st.session_state["comp_m1"] = prev_default if prev_default in options else options[0]
+    st.session_state["comp_m2"] = latest_default if latest_default in options else options[-1]
+
+
 def parse_bangla_month_text(text):
     cleaned = text.translate(BN_DIGITS).strip()
     for bn_name, m_num in BN_MONTH_MAP.items():
@@ -602,10 +609,8 @@ with st.sidebar:
     confirm_delete = st.checkbox("আমি নিশ্চিত, সব ডেটা মুছে ফেলতে চাই", key="confirm_delete_cb")
     if st.button("🗑️ সব ডেটা মুছে ফেলুন", type="secondary", use_container_width=True, disabled=not confirm_delete):
         delete_all_data()
-        st.session_state.pop("last_imported_sig", None)
-        st.session_state.pop("comp_data_sig", None)
-        st.session_state.pop("comp_m1", None)
-        st.session_state.pop("comp_m2", None)
+        for k in ("last_imported_sig", "comp_data_sig", "comp_m1", "comp_m2"):
+            st.session_state.pop(k, None)
         st.rerun()
 
 # ---------------------------------------------------------
@@ -719,10 +724,12 @@ with tab_compare:
     with c4:
         st.write("")
         st.write("")
-        if st.button("↺ রিসেট", key="reset_comp_months"):
-            st.session_state["comp_m1"] = default_prev if default_prev in dropdown_months else dropdown_months[0]
-            st.session_state["comp_m2"] = default_latest if default_latest in dropdown_months else dropdown_months[-1]
-            st.rerun()
+        st.button(
+            "↺ রিসেট",
+            key="reset_comp_months",
+            on_click=reset_compare_months,
+            args=(dropdown_months, default_prev, default_latest, data_sig),
+        )
 
     if branch_filter == "সকল ব্রাঞ্চ (Region Total)":
         m1_rows = df_monthly[df_monthly["Month"] == month_1]

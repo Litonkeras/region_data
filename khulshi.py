@@ -470,19 +470,33 @@ def compute_weighted_or_mean_monthly(df_branch, metrics):
 
 def load_from_db():
     conn = sqlite3.connect(DB_FILE)
-    rows = conn.execute("SELECT month_label, month_date, branch, data_json FROM branch_records").fetchall()
+    rows = conn.execute(
+        "SELECT month_label, month_date, branch, data_json, updated_at FROM branch_records"
+    ).fetchall()
     metrics = [r[0] for r in conn.execute("SELECT metric FROM metric_list ORDER BY idx_order").fetchall()]
     targets = dict(conn.execute("SELECT metric, target_val FROM targets").fetchall())
     conn.close()
 
     if not rows:
-        return pd.DataFrame(), pd.DataFrame(), [], [], {}
+        return pd.DataFrame(), pd.DataFrame(), [], [], {}, None
 
     records = []
-    for m_lbl, m_date, br, d_json in rows:
+    latest_out_ts = ""
+    latest_out_month = None
+
+    for m_lbl, m_date, br, d_json, upd_at in rows:
         norm_lbl, norm_dt = normalize_month_label_and_date(m_lbl, m_date)
+        payload = json.loads(d_json)
+        out_val = to_float(payload.get("Outstanding", np.nan))
+
+        if not np.isnan(out_val) and out_val > 0:
+            upd_key = f"{upd_at or ''}|{pd.Timestamp(norm_dt).strftime('%Y-%m-%d')}"
+            if upd_key > latest_out_ts:
+                latest_out_ts = upd_key
+                latest_out_month = norm_lbl
+
         rec = {"Month": norm_lbl, "MonthDate": pd.Timestamp(norm_dt), "Branch": br}
-        rec.update(json.loads(d_json))
+        rec.update(payload)
         records.append(rec)
 
     df_branch = pd.DataFrame(records)
@@ -491,7 +505,7 @@ def load_from_db():
 
     df_monthly = compute_weighted_or_mean_monthly(df_branch, metrics)
     df_branch = df_branch.sort_values(["MonthDate", "Branch"]).reset_index(drop=True)
-    return df_branch, df_monthly, df_monthly["Month"].tolist(), metrics, targets
+    return df_branch, df_monthly, df_monthly["Month"].tolist(), metrics, targets, latest_out_month
 
 
 def upsert_branch_rows(df_rows, metrics):
@@ -598,6 +612,7 @@ with st.sidebar:
             try:
                 missing_cache = import_excel_to_db(SAVED_FILE, mode=import_mode)
                 st.session_state["last_imported_sig"] = file_sig
+                st.session_state.pop("last_out_sig", None)
                 st.success("ডেটাবেসে সফলভাবে সংরক্ষিত হয়েছে!")
                 if missing_cache:
                     st.warning("Excel-এ কিছু ফর্মুলার cached value পাওয়া যায়নি; প্রয়োজনে টেবিল/ফর্ম থেকে এডিট করুন।")
@@ -609,7 +624,7 @@ with st.sidebar:
     confirm_delete = st.checkbox("আমি নিশ্চিত, সব ডেটা মুছে ফেলতে চাই", key="confirm_delete_cb")
     if st.button("🗑️ সব ডেটা মুছে ফেলুন", type="secondary", use_container_width=True, disabled=not confirm_delete):
         delete_all_data()
-        for k in ("last_imported_sig", "comp_data_sig", "comp_m1", "comp_m2"):
+        for k in ("last_imported_sig", "last_out_sig", "selected_month_kpi", "comp_data_sig", "comp_m1", "comp_m2"):
             st.session_state.pop(k, None)
         st.rerun()
 
@@ -632,19 +647,26 @@ if not has_db_data():
         ### শুরু করার নিয়ম:
 
         1. বাম পাশের সাইডবার থেকে আপনার **`00 Khulshi Region July26-June27_Report_Dashboard.xlsx`** ফাইলটি আপলোড করুন।
-        2. ডেটা **SQLite ডেটাবেসে** সংরক্ষিত থাকবে; ড্রপডাউনে **Jan-26 থেকে Dec-29** পর্যন্ত সব মাস পাওয়া যাবে।
+        2. ডেটা **SQLite ডেটাবেসে** সংরক্ষিত থাকবে; সর্বশেষ যে মাসে **Outstanding** ডেটা যুক্ত করবেন, হোম পেজ স্বয়ংক্রিয়ভাবে সেই মাস দেখাবে।
         3. **ডাটা টেবিল** ট্যাব থেকে কিবোর্ড (টেবিল এডিট) বা মোবাইল (ফর্ম এডিট) দিয়ে সরাসরি ডেটা পরিবর্তন করতে পারবেন।
         """
     )
     st.stop()
 
-df_branch, df_monthly, ordered_months, metrics, targets = load_from_db()
+df_branch, df_monthly, ordered_months, metrics, targets, latest_out_month = load_from_db()
 
 active_months = df_monthly.loc[df_monthly["Outstanding"].fillna(0) > 0, "Month"].tolist() or ordered_months
-default_latest = active_months[-1] if active_months else "Dec-29"
+default_latest = latest_out_month or (active_months[-1] if active_months else "Dec-29")
 default_prev = active_months[-2] if len(active_months) >= 2 else "Jan-26"
 dropdown_months = get_dropdown_months(ordered_months)
 all_branches = sorted(df_branch["Branch"].unique().tolist())
+
+out_sig = f"{latest_out_month}|{len(df_branch)}"
+if st.session_state.get("last_out_sig") != out_sig:
+    st.session_state["last_out_sig"] = out_sig
+    if default_latest in dropdown_months:
+        st.session_state["selected_month_kpi"] = default_latest
+
 data_sig = f"{len(df_branch)}|{','.join(ordered_months)}|{default_prev}|{default_latest}"
 
 with st.sidebar:
@@ -652,7 +674,7 @@ with st.sidebar:
     selected_month_kpi = st.selectbox(
         "সারাংশ ও KPI এর জন্য মাস",
         options=dropdown_months,
-        index=safe_index(dropdown_months, default_latest),
+        key="selected_month_kpi",
     )
 
 # ---------------------------------------------------------
@@ -882,6 +904,7 @@ with tab_raw:
             edited_df["Month"] = edit_month
             edited_df["MonthDate"] = RANGE_LABEL_TO_DATE.get(edit_month, datetime(2027, 1, 1))
             upsert_branch_rows(edited_df, metrics)
+            st.session_state.pop("last_out_sig", None)
             st.session_state[f"ed_ver_{edit_month}"] = ed_ver + 1
             st.success(f"{edit_month} মাসের ডেটা সংরক্ষিত হয়েছে!")
             st.rerun()
@@ -923,6 +946,7 @@ with tab_raw:
                     **updated_vals,
                 }])
                 upsert_branch_rows(save_df, metrics)
+                st.session_state.pop("last_out_sig", None)
                 st.success(f"{m_mob} — {b_mob} আপডেট হয়েছে!")
                 st.rerun()
 

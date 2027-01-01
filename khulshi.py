@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import hashlib
 import sqlite3
@@ -98,8 +99,18 @@ METRIC_ORDER = [
     "Samity", "Member", "Borrower", "Disbursment", "Loan Collection",
     "Outstanding", "Savings Collection", "Savings Refund", "Savings Balance",
     "Due", "Total Due", "OTR", "PAR", "FDR",
-    "Total Income", "Total Expense", "Profit"
+    "Total Income", "Total Expense", "Profit",
 ]
+
+BN_MONTH_MAP = {
+    "জানুয়ারি": 1, "জানুয়ারী": 1, "জানুয়ারি": 1,
+    "ফেব্রুয়ারি": 2, "ফেব্রুয়ারী": 2, "ফেব্রুয়ারি": 2,
+    "মার্চ": 3, "এপ্রিল": 4, "মে": 5, "জুন": 6,
+    "জুলাই": 7, "আগস্ট": 8, "সেপ্টেম্বর": 9,
+    "অক্টোবর": 10, "নভেম্বর": 11, "ডিসেম্বর": 12,
+}
+
+BN_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
 
 
 def build_fiscal_months(start_year=2026, start_month=7, end_year=2029, end_month=7):
@@ -109,16 +120,23 @@ def build_fiscal_months(start_year=2026, start_month=7, end_year=2029, end_month
         end=datetime(end_year, end_month, 1),
         freq="MS",
     )
-    label_to_date = {}
-    date_to_label = {}
-    for dt in dates:
-        lbl = dt.strftime("%b-%y")
-        label_to_date[lbl] = dt
-        date_to_label[(dt.year, dt.month)] = lbl
-    return list(dates), label_to_date, date_to_label
+    label_to_date = {dt.strftime("%b-%y"): dt.to_pydatetime() for dt in dates}
+    return list(dates), label_to_date
 
 
-RANGE_DATES, RANGE_LABEL_TO_DATE, RANGE_DATE_TO_LABEL = build_fiscal_months()
+RANGE_DATES, RANGE_LABEL_TO_DATE = build_fiscal_months()
+
+
+def parse_bangla_month_text(text):
+    cleaned = text.translate(BN_DIGITS).strip()
+    for bn_name, m_num in BN_MONTH_MAP.items():
+        if bn_name in cleaned:
+            yr_match = re.search(r"(20\d{2}|\d{2})", cleaned)
+            if yr_match:
+                yr_raw = int(yr_match.group(1))
+                year = yr_raw if yr_raw >= 100 else 2000 + yr_raw
+                return datetime(year, m_num, 1)
+    return None
 
 
 def normalize_month_label_and_date(raw_month, raw_date=None, fallback_idx=0):
@@ -135,6 +153,11 @@ def normalize_month_label_and_date(raw_month, raw_date=None, fallback_idx=0):
         s = str(raw_month).strip()
         if s in RANGE_LABEL_TO_DATE:
             return s, RANGE_LABEL_TO_DATE[s]
+
+        bn_dt = parse_bangla_month_text(s)
+        if bn_dt is not None:
+            return bn_dt.strftime("%b-%y"), bn_dt
+
         for fmt in ("%b-%y", "%B-%y", "%b %y", "%Y-%m-%d", "%Y-%m", "%d/%m/%Y", "%m/%d/%Y"):
             try:
                 parsed = datetime.strptime(s, fmt).replace(day=1)
@@ -154,7 +177,10 @@ def normalize_month_label_and_date(raw_month, raw_date=None, fallback_idx=0):
 
 
 def to_float(val):
-    if val is None or (isinstance(val, str) and val.strip() in ("", "#DIV/0!", "-", "#VALUE!", "#REF!", "#NAME?", "N/A", "None")):
+    if val is None or (
+        isinstance(val, str)
+        and val.strip() in ("", "#DIV/0!", "-", "#VALUE!", "#REF!", "#NAME?", "N/A", "None")
+    ):
         return np.nan
     try:
         if isinstance(val, str):
@@ -164,6 +190,9 @@ def to_float(val):
         return np.nan
 
 
+# ---------------------------------------------------------
+# Database Operations
+# ---------------------------------------------------------
 def init_db():
     conn = sqlite3.connect(DB_FILE)
     cur = conn.cursor()
@@ -245,7 +274,9 @@ def parse_excel_data(filepath):
     while r <= max_r:
         cell_a = ws.cell(r, 1).value
         cell_b = ws.cell(r, 2).value
-        if isinstance(cell_a, (datetime, pd.Timestamp)) or (isinstance(cell_b, str) and cell_b.strip().lower() == "branch name"):
+        if isinstance(cell_a, (datetime, pd.Timestamp)) or (
+            isinstance(cell_b, str) and cell_b.strip().lower() == "branch name"
+        ):
             month_label, month_sort = normalize_month_label_and_date(
                 raw_month=cell_a,
                 raw_date=cell_a if isinstance(cell_a, (datetime, pd.Timestamp)) else None,
@@ -254,11 +285,11 @@ def parse_excel_data(filepath):
             if month_label not in months_seen:
                 months_seen.append(month_label)
 
-            headers = {}
-            for c in range(3, ws.max_column + 1):
-                h = ws.cell(r, c).value
-                if h is not None and str(h).strip() != "":
-                    headers[c] = str(h).strip()
+            headers = {
+                c: str(ws.cell(r, c).value).strip()
+                for c in range(3, ws.max_column + 1)
+                if ws.cell(r, c).value is not None and str(ws.cell(r, c).value).strip() != ""
+            }
 
             br_r = r + 1
             while br_r <= max_r:
@@ -269,11 +300,7 @@ def parse_excel_data(filepath):
                 if b_str == "" or b_str.lower() in ("branch name", "total"):
                     break
 
-                row_dict = {
-                    "Month": month_label,
-                    "MonthDate": month_sort,
-                    "Branch": b_str,
-                }
+                row_dict = {"Month": month_label, "MonthDate": month_sort, "Branch": b_str}
                 for c, h_name in headers.items():
                     raw_val = ws.cell(br_r, c).value
                     if isinstance(raw_val, str) and raw_val.startswith("="):
@@ -302,7 +329,7 @@ def parse_excel_data(filepath):
         for rr in range(3, ws_sum.max_row + 1):
             comp = ws_sum.cell(rr, 1).value
             tgt = ws_sum.cell(rr, 15).value
-            if comp is not None and isinstance(comp, str):
+            if isinstance(comp, str):
                 t_val = to_float(tgt)
                 if not np.isnan(t_val):
                     targets[comp.strip()] = t_val
@@ -328,10 +355,10 @@ def import_excel_to_db(filepath, mode="merge"):
         m_lbl, m_dt = normalize_month_label_and_date(row.get("Month"), row.get("MonthDate"))
         m_date = pd.Timestamp(m_dt).strftime("%Y-%m-%d")
         br = str(row["Branch"]).strip()
-        payload = {}
-        for m in metrics:
-            val = to_float(row.get(m, np.nan))
-            payload[m] = None if np.isnan(val) else val
+        payload = {
+            m: (None if np.isnan(to_float(row.get(m, np.nan))) else to_float(row.get(m, np.nan)))
+            for m in metrics
+        }
 
         if mode == "fill_only" and (m_lbl, br) in existing_map:
             old_payload = existing_map[(m_lbl, br)]
@@ -375,7 +402,6 @@ def has_db_data():
 
 
 def compute_weighted_or_mean_monthly(df_branch, metrics):
-    """OTR/PAR-এর জন্য Outstanding-weighted average (সম্ভব হলে), নইলে simple mean।"""
     rows = []
     for (m_lbl, m_dt), grp in df_branch.groupby(["Month", "MonthDate"], sort=True):
         rec = {"Month": m_lbl, "MonthDate": m_dt}
@@ -396,15 +422,12 @@ def compute_weighted_or_mean_monthly(df_branch, metrics):
                 rec[m] = float(vals.sum(min_count=1)) if vals.notna().any() else np.nan
         rows.append(rec)
 
-    df_monthly = pd.DataFrame(rows).sort_values("MonthDate").reset_index(drop=True)
-    return df_monthly
+    return pd.DataFrame(rows).sort_values("MonthDate").reset_index(drop=True)
 
 
 def load_from_db():
     conn = sqlite3.connect(DB_FILE)
-    rows = conn.execute(
-        "SELECT month_label, month_date, branch, data_json FROM branch_records"
-    ).fetchall()
+    rows = conn.execute("SELECT month_label, month_date, branch, data_json FROM branch_records").fetchall()
     metrics = [r[0] for r in conn.execute("SELECT metric FROM metric_list ORDER BY idx_order").fetchall()]
     targets = dict(conn.execute("SELECT metric, target_val FROM targets").fetchall())
     conn.close()
@@ -415,13 +438,8 @@ def load_from_db():
     records = []
     for m_lbl, m_date, br, d_json in rows:
         norm_lbl, norm_dt = normalize_month_label_and_date(m_lbl, m_date)
-        rec = {
-            "Month": norm_lbl,
-            "MonthDate": pd.Timestamp(norm_dt),
-            "Branch": br,
-        }
-        payload = json.loads(d_json)
-        rec.update(payload)
+        rec = {"Month": norm_lbl, "MonthDate": pd.Timestamp(norm_dt), "Branch": br}
+        rec.update(json.loads(d_json))
         records.append(rec)
 
     df_branch = pd.DataFrame(records)
@@ -430,8 +448,7 @@ def load_from_db():
 
     df_monthly = compute_weighted_or_mean_monthly(df_branch, metrics)
     df_branch = df_branch.sort_values(["MonthDate", "Branch"]).reset_index(drop=True)
-    ordered_months = df_monthly["Month"].tolist()
-    return df_branch, df_monthly, ordered_months, metrics, targets
+    return df_branch, df_monthly, df_monthly["Month"].tolist(), metrics, targets
 
 
 def upsert_branch_rows(df_rows, metrics):
@@ -468,6 +485,9 @@ def upsert_branch_rows(df_rows, metrics):
     conn.close()
 
 
+# ---------------------------------------------------------
+# Formatting & Styling Helpers
+# ---------------------------------------------------------
 def fmt_num(val, metric_name=""):
     if pd.isna(val):
         return "—"
@@ -481,9 +501,11 @@ def style_comparison_df(df):
         if pd.isna(val) or val == 0:
             return "color: #475569;"
         is_good = (val < 0) if row_metric in LOWER_IS_BETTER else (val > 0)
-        if is_good:
-            return "background-color: #dcfce7; color: #166534; font-weight: 600;"
-        return "background-color: #fee2e2; color: #991b1b; font-weight: 600;"
+        return (
+            "background-color: #dcfce7; color: #166534; font-weight: 600;"
+            if is_good
+            else "background-color: #fee2e2; color: #991b1b; font-weight: 600;"
+        )
 
     def apply_row_style(row):
         styles = [""] * len(row)
@@ -493,11 +515,7 @@ def style_comparison_df(df):
                 styles[i] = color_diff(row["_raw_diff"], metric)
         return styles
 
-    return (
-        df.style
-        .apply(apply_row_style, axis=1)
-        .hide(axis="columns", subset=["_raw_diff"])
-    )
+    return df.style.apply(apply_row_style, axis=1).hide(axis="columns", subset=["_raw_diff"])
 
 
 init_db()
@@ -591,6 +609,9 @@ with st.sidebar:
     )
     all_branches = sorted(df_branch["Branch"].unique().tolist())
 
+# ---------------------------------------------------------
+# Tabs
+# ---------------------------------------------------------
 tab_overview, tab_compare, tab_trends, tab_branch, tab_raw = st.tabs([
     "📌 একনজরে (Overview)",
     "⚖️ ২টি মাসের তুলনা",
@@ -631,7 +652,10 @@ with tab_overview:
 
     st.markdown("---")
     st.subheader("মাসিক সারসংক্ষেপ (Monthly Summary Table)")
-    disp_cols = ["Month"] + [m for m in ["Member", "Borrower", "Disbursment", "Outstanding", "Savings Balance", "Due", "Total Due", "OTR", "PAR", "Profit"] if m in metrics]
+    disp_cols = ["Month"] + [
+        m for m in ["Member", "Borrower", "Disbursment", "Outstanding", "Savings Balance", "Due", "Total Due", "OTR", "PAR", "Profit"]
+        if m in metrics
+    ]
     df_sum_disp = df_monthly[disp_cols].copy()
     for m in disp_cols[1:]:
         df_sum_disp[m] = df_sum_disp[m].apply(lambda x, mk=m: fmt_num(x, mk))
@@ -746,17 +770,22 @@ with tab_raw:
             (df_branch["Month"] == edit_month) & (df_branch["Branch"].isin(filter_br_raw))
         ][["Month", "MonthDate", "Branch"] + metrics].copy()
 
+        ed_ver = st.session_state.get(f"ed_ver_{edit_month}", 0)
         edited_df = st.data_editor(
             df_edit_src,
             num_rows="dynamic",
             use_container_width=True,
             hide_index=True,
             disabled=["Month", "MonthDate"],
-            key=f"editor_{edit_month}",
+            key=f"editor_{edit_month}_{ed_ver}",
         )
 
         if st.button("💾 টেবিলের পরিবর্তন ডেটাবেসে সেভ করুন", type="primary", use_container_width=True):
+            edited_df = edited_df.copy()
+            edited_df["Month"] = edit_month
+            edited_df["MonthDate"] = RANGE_LABEL_TO_DATE.get(edit_month, datetime(2027, 1, 1))
             upsert_branch_rows(edited_df, metrics)
+            st.session_state[f"ed_ver_{edit_month}"] = ed_ver + 1
             st.success(f"{edit_month} মাসের ডেটা সংরক্ষিত হয়েছে!")
             st.rerun()
     else:
@@ -765,7 +794,11 @@ with tab_raw:
         b_mob = c_b.selectbox("ব্রাঞ্চ", options=all_branches, key="mob_b")
 
         cur_row = df_branch[(df_branch["Month"] == m_mob) & (df_branch["Branch"] == b_mob)]
-        base_vals = cur_row.iloc[0].to_dict() if not cur_row.empty else {"Month": m_mob, "MonthDate": RANGE_LABEL_TO_DATE.get(m_mob, datetime(2026, 7, 1)), "Branch": b_mob}
+        base_vals = (
+            cur_row.iloc[0].to_dict()
+            if not cur_row.empty
+            else {"Month": m_mob, "MonthDate": RANGE_LABEL_TO_DATE.get(m_mob, datetime(2027, 1, 1)), "Branch": b_mob}
+        )
 
         with st.form(key=f"mob_form_{m_mob}_{b_mob}"):
             updated_vals = {}
@@ -778,16 +811,17 @@ with tab_raw:
                 fmt_v = "%.2f" if m in PERCENT_METRICS else "%.0f"
                 with cols[idx % 2]:
                     num_val = st.number_input(m, value=default_v, step=step_v, format=fmt_v)
-                    keep_empty = False
-                    if was_missing:
+                    if was_missing and num_val == 0.0:
                         keep_empty = st.checkbox(f"{m} ফাঁকা (None) রাখুন", value=True, key=f"empty_{m_mob}_{b_mob}_{m}")
-                    updated_vals[m] = None if (keep_empty and num_val == 0.0) else num_val
+                        updated_vals[m] = None if keep_empty else 0.0
+                    else:
+                        updated_vals[m] = num_val
 
             submitted = st.form_submit_button("💾 এই ব্রাঞ্চের ডেটা সেভ করুন", type="primary", use_container_width=True)
             if submitted:
                 save_df = pd.DataFrame([{
                     "Month": m_mob,
-                    "MonthDate": base_vals.get("MonthDate", RANGE_LABEL_TO_DATE.get(m_mob, datetime(2026, 7, 1))),
+                    "MonthDate": base_vals.get("MonthDate", RANGE_LABEL_TO_DATE.get(m_mob, datetime(2027, 1, 1))),
                     "Branch": b_mob,
                     **updated_vals,
                 }])

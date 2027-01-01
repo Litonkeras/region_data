@@ -802,8 +802,8 @@ with st.sidebar:
 st.markdown(
     """
     <div class="main-header">
-        <h1>📊 খুলশী রিজিওন | পারফরম্যান্স ড্যাশবোর্ড (Jan-26 – Dec-29)</h1>
-        <p>মাসিক ও ব্রাঞ্চ-ভিত্তিক বিশ্লেষণ, ক্লাউড-সুরক্ষিত সংরক্ষণ ও এডিট সুবিধা (৪৮ মাসের সময়সীমা)</p>
+        <h1>📊 খুলশী রিজিওন | পারফরম্যান্স ড্যাশবোর্ড</h1>
+        <p>মাসিক ও ব্রাঞ্চ-ভিত্তিক বিশ্লেষণ, ক্লাউড-সুরক্ষিত সংরক্ষণ ও এডিট সুবিধা</p>
     </div>
     """,
     unsafe_allow_html=True,
@@ -851,7 +851,7 @@ with st.sidebar:
 tab_overview, tab_compare, tab_trends, tab_branch, tab_raw = st.tabs([
     "📌 একনজরে (Overview)",
     "⚖️ ২টি মাসের তুলনা",
-    "📈 ট্রেন্ড চার্ট (Jan-26–Dec-29)",
+    "📈 ট্রেন্ড চার্ট",
     "🏢 ব্রাঞ্চ বিশ্লেষণ",
     "📋 ডাটা টেবিল ও এডিট",
 ])
@@ -990,7 +990,7 @@ with tab_compare:
     )
 
 with tab_trends:
-    st.subheader("ট্রেন্ড চার্ট (Jan-26 থেকে Dec-29)")
+    st.subheader("ট্রেন্ড চার্ট")
     trend_metric = st.selectbox("যে সূচকের ট্রেন্ড দেখতে চান:", options=metrics, index=metrics.index("Outstanding") if "Outstanding" in metrics else 0)
     fig = px.line(
         df_monthly,
@@ -1121,6 +1121,6 @@ with tab_raw:
     st.download_button(
         label="📥 সম্পূর্ণ ডেটা CSV হিসেবে ডাউনলোড করুন",
         data=df_branch.drop(columns=["MonthDate"]).to_csv(index=False).encode("utf-8-sig"),
-        file_name="khulshi_jan26_dec29_data.csv",
+        file_name="khulshi_dashboard_data.csv",
         mime="text/csv",
     )

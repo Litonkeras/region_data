@@ -1,5 +1,6 @@
 import os
 import json
+import hashlib
 import sqlite3
 from datetime import datetime
 import warnings
@@ -15,7 +16,7 @@ import plotly.express as px
 # Page Configuration & Styling
 # ---------------------------------------------------------
 st.set_page_config(
-    page_title="খুলশী রিজিওন | ১২ মাসের ড্যাশবোর্ড",
+    page_title="খুলশী রিজিওন | Jul-26–Jul-29 ড্যাশবোর্ড",
     page_icon="📊",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -101,10 +102,63 @@ METRIC_ORDER = [
 ]
 
 
+def build_fiscal_months(start_year=2026, start_month=7, end_year=2029, end_month=7):
+    """Jul-26 থেকে Jul-29 পর্যন্ত মাসের লেবেল ও তারিখ ম্যাপ তৈরি করে।"""
+    dates = pd.date_range(
+        start=datetime(start_year, start_month, 1),
+        end=datetime(end_year, end_month, 1),
+        freq="MS",
+    )
+    label_to_date = {}
+    date_to_label = {}
+    for dt in dates:
+        lbl = dt.strftime("%b-%y")
+        label_to_date[lbl] = dt
+        date_to_label[(dt.year, dt.month)] = lbl
+    return list(dates), label_to_date, date_to_label
+
+
+RANGE_DATES, RANGE_LABEL_TO_DATE, RANGE_DATE_TO_LABEL = build_fiscal_months()
+
+
+def normalize_month_label_and_date(raw_month, raw_date=None, fallback_idx=0):
+    """ইনপুট মাস/তারিখকে Jul-26 .. Jul-29 ফরম্যাটে স্বাভাবিকীকরণ করে।"""
+    if isinstance(raw_date, (datetime, pd.Timestamp)):
+        dt = pd.Timestamp(raw_date).to_pydatetime().replace(day=1)
+        return dt.strftime("%b-%y"), dt
+
+    if isinstance(raw_month, (datetime, pd.Timestamp)):
+        dt = pd.Timestamp(raw_month).to_pydatetime().replace(day=1)
+        return dt.strftime("%b-%y"), dt
+
+    if raw_month is not None:
+        s = str(raw_month).strip()
+        if s in RANGE_LABEL_TO_DATE:
+            return s, RANGE_LABEL_TO_DATE[s]
+        for fmt in ("%b-%y", "%B-%y", "%b %y", "%Y-%m-%d", "%Y-%m", "%d/%m/%Y", "%m/%d/%Y"):
+            try:
+                parsed = datetime.strptime(s, fmt).replace(day=1)
+                return parsed.strftime("%b-%y"), parsed
+            except ValueError:
+                continue
+
+    if raw_date is not None and str(raw_date).strip() != "":
+        try:
+            parsed = pd.to_datetime(raw_date).to_pydatetime().replace(day=1)
+            return parsed.strftime("%b-%y"), parsed
+        except Exception:
+            pass
+
+    fallback_dt = RANGE_DATES[min(fallback_idx, len(RANGE_DATES) - 1)].to_pydatetime()
+    return fallback_dt.strftime("%b-%y"), fallback_dt
+
+
 def to_float(val):
-    if val is None or (isinstance(val, str) and val.strip() in ("", "#DIV/0!", "-", "#VALUE!")):
+    if val is None or (isinstance(val, str) and val.strip() in ("", "#DIV/0!", "-", "#VALUE!", "#REF!", "#NAME?", "N/A", "None")):
         return np.nan
     try:
+        if isinstance(val, str):
+            val = val.replace(",", "").replace("%", "").strip()
         return float(val)
     except (ValueError, TypeError):
         return np.nan
@@ -139,16 +193,24 @@ def init_db():
     conn.close()
 
 
+def compute_bytes_sha256(data_bytes):
+    return hashlib.sha256(data_bytes).hexdigest()
+
+
 def save_uploaded_file(uploaded_file):
+    raw_bytes = uploaded_file.getvalue()
+    file_hash = compute_bytes_sha256(raw_bytes)
     with open(SAVED_FILE, "wb") as f:
-        f.write(uploaded_file.getbuffer())
+        f.write(raw_bytes)
     meta = {
         "filename": uploaded_file.name,
         "uploaded_at": datetime.now().strftime("%Y-%m-%d %I:%M:%S %p"),
-        "size_kb": round(len(uploaded_file.getbuffer()) / 1024, 1),
+        "size_kb": round(len(raw_bytes) / 1024, 1),
+        "sha256": file_hash,
     }
     with open(META_FILE, "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=2)
+    return file_hash
 
 
 def get_saved_meta():
@@ -176,20 +238,19 @@ def parse_excel_data(filepath):
     ws = wb["ডাটা ইনপুট"]
     records = []
     months_seen = []
+    missing_formula_cache = False
 
     r = 1
     max_r = ws.max_row
     while r <= max_r:
         cell_a = ws.cell(r, 1).value
         cell_b = ws.cell(r, 2).value
-        if isinstance(cell_a, datetime) or (isinstance(cell_b, str) and cell_b.strip().lower() == "branch name"):
-            if isinstance(cell_a, datetime):
-                month_label = cell_a.strftime("%b-%y")
-                month_sort = cell_a
-            else:
-                month_label = str(cell_a).strip() if cell_a else f"Month_{len(months_seen)+1}"
-                month_sort = datetime(2026, 7, 1)
-
+        if isinstance(cell_a, (datetime, pd.Timestamp)) or (isinstance(cell_b, str) and cell_b.strip().lower() == "branch name"):
+            month_label, month_sort = normalize_month_label_and_date(
+                raw_month=cell_a,
+                raw_date=cell_a if isinstance(cell_a, (datetime, pd.Timestamp)) else None,
+                fallback_idx=len(months_seen),
+            )
             if month_label not in months_seen:
                 months_seen.append(month_label)
 
@@ -214,7 +275,12 @@ def parse_excel_data(filepath):
                     "Branch": b_str,
                 }
                 for c, h_name in headers.items():
-                    row_dict[h_name] = to_float(ws.cell(br_r, c).value)
+                    raw_val = ws.cell(br_r, c).value
+                    if isinstance(raw_val, str) and raw_val.startswith("="):
+                        missing_formula_cache = True
+                        row_dict[h_name] = np.nan
+                    else:
+                        row_dict[h_name] = to_float(raw_val)
                 records.append(row_dict)
                 br_r += 1
             r = br_r + 1
@@ -241,16 +307,11 @@ def parse_excel_data(filepath):
                 if not np.isnan(t_val):
                     targets[comp.strip()] = t_val
 
-    return df_branch, metrics, targets
+    return df_branch, metrics, targets, missing_formula_cache
 
 
 def import_excel_to_db(filepath, mode="merge"):
-    """
-    mode='merge'     -> বিদ্যমান ডেটা না মুছে শুধু নতুন/পরিবর্তিত রো যুক্ত বা আপডেট করে
-    mode='fill_only' -> শুধু যেসব ঘর/ব্রাঞ্চ ফাঁকা বা 0 আছে সেখানে ভরায়, ম্যানুয়াল এডিট অক্ষত রাখে
-    mode='replace'   -> আগের সব ডেটা মুছে নতুন Excel এর ডেটা বসায়
-    """
-    df_branch, metrics, targets = parse_excel_data(filepath)
+    df_branch, metrics, targets, missing_cache = parse_excel_data(filepath)
     conn = sqlite3.connect(DB_FILE)
     cur = conn.cursor()
 
@@ -264,9 +325,9 @@ def import_excel_to_db(filepath, mode="merge"):
             existing_map[(m_lbl, br)] = json.loads(d_json)
 
     for _, row in df_branch.iterrows():
-        m_lbl = str(row["Month"])
-        m_date = pd.to_datetime(row["MonthDate"]).strftime("%Y-%m-%d")
-        br = str(row["Branch"])
+        m_lbl, m_dt = normalize_month_label_and_date(row.get("Month"), row.get("MonthDate"))
+        m_date = pd.Timestamp(m_dt).strftime("%Y-%m-%d")
+        br = str(row["Branch"]).strip()
         payload = {}
         for m in metrics:
             val = to_float(row.get(m, np.nan))
@@ -295,7 +356,6 @@ def import_excel_to_db(filepath, mode="merge"):
             ON CONFLICT(metric) DO UPDATE SET target_val = excluded.target_val
         """, (k, float(v)))
 
-    # Metric order preserve
     existing_metrics = [r[0] for r in cur.execute("SELECT metric FROM metric_list ORDER BY idx_order")]
     merged_metrics = existing_metrics + [m for m in metrics if m not in existing_metrics]
     cur.execute("DELETE FROM metric_list")
@@ -304,6 +364,7 @@ def import_excel_to_db(filepath, mode="merge"):
 
     conn.commit()
     conn.close()
+    return missing_cache
 
 
 def has_db_data():
@@ -311,6 +372,32 @@ def has_db_data():
     cnt = conn.execute("SELECT COUNT(*) FROM branch_records").fetchone()[0]
     conn.close()
     return cnt > 0
+
+
+def compute_weighted_or_mean_monthly(df_branch, metrics):
+    """OTR/PAR-এর জন্য Outstanding-weighted average (সম্ভব হলে), নইলে simple mean।"""
+    rows = []
+    for (m_lbl, m_dt), grp in df_branch.groupby(["Month", "MonthDate"], sort=True):
+        rec = {"Month": m_lbl, "MonthDate": m_dt}
+        weights = pd.to_numeric(grp["Outstanding"], errors="coerce") if "Outstanding" in grp.columns else None
+
+        for m in metrics:
+            if m not in grp.columns:
+                continue
+            vals = pd.to_numeric(grp[m], errors="coerce")
+            if m in PERCENT_METRICS:
+                if weights is not None:
+                    mask = vals.notna() & weights.notna() & (weights > 0)
+                    if mask.any() and weights[mask].sum() > 0:
+                        rec[m] = float(np.average(vals[mask], weights=weights[mask]))
+                        continue
+                rec[m] = float(vals.mean()) if vals.notna().any() else np.nan
+            else:
+                rec[m] = float(vals.sum(min_count=1)) if vals.notna().any() else np.nan
+        rows.append(rec)
+
+    df_monthly = pd.DataFrame(rows).sort_values("MonthDate").reset_index(drop=True)
+    return df_monthly
 
 
 def load_from_db():
@@ -327,9 +414,10 @@ def load_from_db():
 
     records = []
     for m_lbl, m_date, br, d_json in rows:
+        norm_lbl, norm_dt = normalize_month_label_and_date(m_lbl, m_date)
         rec = {
-            "Month": m_lbl,
-            "MonthDate": pd.to_datetime(m_date),
+            "Month": norm_lbl,
+            "MonthDate": pd.Timestamp(norm_dt),
             "Branch": br,
         }
         payload = json.loads(d_json)
@@ -340,13 +428,7 @@ def load_from_db():
     if not metrics:
         metrics = [m for m in METRIC_ORDER if m in df_branch.columns]
 
-    agg_dict = {m: ("mean" if m in PERCENT_METRICS else "sum") for m in metrics if m in df_branch.columns}
-    df_monthly = (
-        df_branch.groupby(["Month", "MonthDate"], as_index=False)
-        .agg(agg_dict)
-        .sort_values("MonthDate")
-        .reset_index(drop=True)
-    )
+    df_monthly = compute_weighted_or_mean_monthly(df_branch, metrics)
     df_branch = df_branch.sort_values(["MonthDate", "Branch"]).reset_index(drop=True)
     ordered_months = df_monthly["Month"].tolist()
     return df_branch, df_monthly, ordered_months, metrics, targets
@@ -358,15 +440,20 @@ def upsert_branch_rows(df_rows, metrics):
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     for _, row in df_rows.iterrows():
-        m_lbl = str(row["Month"]).strip()
-        br = str(row["Branch"]).strip()
-        if not m_lbl or not br:
+        br = str(row.get("Branch", "")).strip()
+        if not br:
             continue
-        m_date = pd.to_datetime(row["MonthDate"]).strftime("%Y-%m-%d") if "MonthDate" in row and pd.notna(row["MonthDate"]) else "2026-07-01"
+        m_lbl, m_dt = normalize_month_label_and_date(row.get("Month"), row.get("MonthDate"))
+        m_date = pd.Timestamp(m_dt).strftime("%Y-%m-%d")
+
         payload = {}
         for m in metrics:
-            val = to_float(row.get(m, np.nan))
-            payload[m] = None if np.isnan(val) else val
+            raw_val = row.get(m, np.nan)
+            if raw_val is None or (isinstance(raw_val, str) and raw_val.strip() == ""):
+                payload[m] = None
+            else:
+                val = to_float(raw_val)
+                payload[m] = None if np.isnan(val) else val
 
         cur.execute("""
             INSERT INTO branch_records (month_label, month_date, branch, data_json, updated_at)
@@ -431,7 +518,7 @@ with st.sidebar:
         options=["merge", "fill_only", "replace"],
         format_func=lambda x: {
             "merge": "Safe Merge (আগের ডেটা রেখে আপডেট)",
-            "fill_only": "Fill Missing Only (ম্যানুয়াল এডিট অক্ষত)",
+            "fill_only": "Fill Missing Only (ম্যানুয়াল এডিট অক্ষত)",
             "replace": "Replace All (সব মুছে নতুন ডেটা)",
         }[x],
         index=0,
@@ -443,19 +530,23 @@ with st.sidebar:
         key="excel_uploader",
     )
     if uploaded_file is not None:
-        file_sig = f"{uploaded_file.name}_{uploaded_file.size}_{import_mode}"
+        file_hash = compute_bytes_sha256(uploaded_file.getvalue())
+        file_sig = f"{file_hash}_{import_mode}"
         if st.session_state.get("last_imported_sig") != file_sig:
             save_uploaded_file(uploaded_file)
             try:
-                import_excel_to_db(SAVED_FILE, mode=import_mode)
+                missing_cache = import_excel_to_db(SAVED_FILE, mode=import_mode)
                 st.session_state["last_imported_sig"] = file_sig
                 st.success("ডেটাবেসে সফলভাবে সংরক্ষিত হয়েছে!")
+                if missing_cache:
+                    st.warning("Excel-এ কিছু ফর্মুলার cached value পাওয়া যায়নি; প্রয়োজনে টেবিল/ফর্ম থেকে এডিট করুন।")
                 st.rerun()
             except Exception as e:
                 st.error(f"ইমপোর্ট সমস্যা: {e}")
 
     st.markdown("---")
-    if st.button("🗑️ সব ডেটা মুছে ফেলুন", type="secondary", use_container_width=True):
+    confirm_delete = st.checkbox("আমি নিশ্চিত, সব ডেটা মুছে ফেলতে চাই", key="confirm_delete_cb")
+    if st.button("🗑️ সব ডেটা মুছে ফেলুন", type="secondary", use_container_width=True, disabled=not confirm_delete):
         delete_all_data()
         st.session_state.pop("last_imported_sig", None)
         st.rerun()
@@ -466,8 +557,8 @@ with st.sidebar:
 st.markdown(
     """
     <div class="main-header">
-        <h1>📊 খুলশী রিজিওন | ১২ মাসের পারফরম্যান্স ড্যাশবোর্ড</h1>
-        <p>মাসিক ও ব্রাঞ্চ-ভিত্তিক বিশ্লেষণ, নিরাপদ ডেটাবেস সংরক্ষণ ও এডিট সুবিধা (FY 2026–27)</p>
+        <h1>📊 খুলশী রিজিওন | পারফরম্যান্স ড্যাশবোর্ড (Jul-26 – Jul-29)</h1>
+        <p>মাসিক ও ব্রাঞ্চ-ভিত্তিক বিশ্লেষণ, নিরাপদ ডেটাবেস সংরক্ষণ ও এডিট সুবিধা (৩৭ মাসের সময়সীমা)</p>
     </div>
     """,
     unsafe_allow_html=True,
@@ -477,9 +568,10 @@ if not has_db_data():
     st.markdown(
         """
         ### শুরু করার নিয়ম:
+
         1. বাম পাশের সাইডবার থেকে আপনার **`00 Khulshi Region July26-June27_Report_Dashboard.xlsx`** ফাইলটি আপলোড করুন।
-        2. ডেটা **SQLite ডেটাবেসে** সংরক্ষিত থাকবে; পরের বার নতুন ফাইল আপলোড করলে **Safe Merge** মোড আপনার আগের এডিটগুলো সুরক্ষিত রাখবে।
-        3. **ডাটা টেবিল** ট্যাব থেকে কিবোর্ড (টেবিল এডিট) বা মোবাইল (ফর্ম এডিট) দিয়ে সরাসরি ডেটা পরিবর্তন করতে পারবেন।
+        2. ডেটা **SQLite ডেটাবেসে** সংরক্ষিত থাকবে; পরের বার নতুন ফাইল আপলোড করলে **Safe Merge** মোড আপনার আগের এডিটগুলো সুরক্ষিত রাখবে এবং মাসগুলো **Jul-26 থেকে Jul-29** রেঞ্জে সাজানো থাকবে।
+        3. **ডাটা টেবিল** ট্যাব থেকে কিবোর্ড (টেবিল এডিট) বা মোবাইল (ফর্ম এডিট) দিয়ে সরাসরি ডেটা পরিবর্তন করতে পারবেন।
         """
     )
     st.stop()
@@ -502,14 +594,15 @@ with st.sidebar:
 tab_overview, tab_compare, tab_trends, tab_branch, tab_raw = st.tabs([
     "📌 একনজরে (Overview)",
     "⚖️ ২টি মাসের তুলনা",
-    "📈 ১২ মাসের ট্রেন্ড",
+    "📈 ট্রেন্ড চার্ট (Jul-26–Jul-29)",
     "🏢 ব্রাঞ্চ বিশ্লেষণ",
     "📋 ডাটা টেবিল ও এডিট",
 ])
 
 with tab_overview:
     row_sel = df_monthly[df_monthly["Month"] == selected_month_kpi].iloc[0]
-    st.subheader(f"{selected_month_kpi} মাসের মূল সূচকসমূহ (Region Total / Average)")
+    st.subheader(f"{selected_month_kpi} মাসের মূল সূচকসমূহ (Region Total / Weighted Avg)")
+    st.caption("OTR ও PAR সম্ভব হলে Outstanding-weighted average হিসেবে গণনা করা হয়েছে; বেস না থাকলে সাধারণ গড়।")
 
     kpi_cols = st.columns(4)
     kpis = [
@@ -518,8 +611,8 @@ with tab_overview:
         ("মোট ঋণ স্থিতি (Outstanding)", row_sel.get("Outstanding", np.nan), "Outstanding", "#0f766e"),
         ("মোট সঞ্চয় স্থিতি (Savings)", row_sel.get("Savings Balance", np.nan), "Savings Balance", "#047857"),
         ("মোট বকেয়া (Total Due)", row_sel.get("Total Due", np.nan), "Total Due", "#b91c1c"),
-        ("গড় OTR", row_sel.get("OTR", np.nan), "OTR", "#15803d"),
-        ("গড় PAR", row_sel.get("PAR", np.nan), "PAR", "#c2410c"),
+        ("OTR", row_sel.get("OTR", np.nan), "OTR", "#15803d"),
+        ("PAR", row_sel.get("PAR", np.nan), "PAR", "#c2410c"),
         ("মোট বিতরণ (Disbursment)", row_sel.get("Disbursment", np.nan), "Disbursment", "#4338ca"),
     ]
 
@@ -537,7 +630,7 @@ with tab_overview:
             )
 
     st.markdown("---")
-    st.subheader("১২ মাসের সারসংক্ষেপ (Monthly Summary Table)")
+    st.subheader("মাসিক সারসংক্ষেপ (Monthly Summary Table)")
     disp_cols = ["Month"] + [m for m in ["Member", "Borrower", "Disbursment", "Outstanding", "Savings Balance", "Due", "Total Due", "OTR", "PAR", "Profit"] if m in metrics]
     df_sum_disp = df_monthly[disp_cols].copy()
     for m in disp_cols[1:]:
@@ -602,21 +695,21 @@ with tab_compare:
     )
 
 with tab_trends:
-    st.subheader("১২ মাসের ট্রেন্ড চার্ট (Interactive Visualization)")
+    st.subheader("ট্রেন্ড চার্ট (Jul-26 থেকে Jul-29)")
     trend_metric = st.selectbox("যে সূচকের ট্রেন্ড দেখতে চান:", options=metrics, index=metrics.index("Outstanding") if "Outstanding" in metrics else 0)
     fig = px.line(
         df_monthly,
         x="Month",
         y=trend_metric,
         markers=True,
-        title=f"{trend_metric} — ১২ মাসের গতিপ্রকৃতি (Jul-26 থেকে Jun-27)",
+        title=f"{trend_metric} — গতিপ্রকৃতি (Jul-26 থেকে Jul-29)",
         template="plotly_white",
     )
     fig.update_traces(line=dict(width=3, color="#1e3a8a"), marker=dict(size=8, color="#0ea5e9"))
     fig.update_layout(height=430, xaxis_title="মাস", yaxis_title=trend_metric)
     st.plotly_chart(fig, use_container_width=True)
     if trend_metric in targets:
-        st.info(f"**বার্ষিক লক্ষ্যমাত্রা (Annual Target):** {fmt_num(targets[trend_metric], trend_metric)}")
+        st.info(f"**লক্ষ্যমাত্রা (Target):** {fmt_num(targets[trend_metric], trend_metric)}")
 
 with tab_branch:
     st.subheader(f"ব্রাঞ্চ-ভিত্তিক তুলনা ({selected_month_kpi})")
@@ -672,24 +765,29 @@ with tab_raw:
         b_mob = c_b.selectbox("ব্রাঞ্চ", options=all_branches, key="mob_b")
 
         cur_row = df_branch[(df_branch["Month"] == m_mob) & (df_branch["Branch"] == b_mob)]
-        base_vals = cur_row.iloc[0].to_dict() if not cur_row.empty else {"Month": m_mob, "MonthDate": datetime(2026, 7, 1), "Branch": b_mob}
+        base_vals = cur_row.iloc[0].to_dict() if not cur_row.empty else {"Month": m_mob, "MonthDate": RANGE_LABEL_TO_DATE.get(m_mob, datetime(2026, 7, 1)), "Branch": b_mob}
 
         with st.form(key=f"mob_form_{m_mob}_{b_mob}"):
             updated_vals = {}
             cols = st.columns(2)
             for idx, m in enumerate(metrics):
-                v = to_float(base_vals.get(m, 0.0))
-                default_v = 0.0 if np.isnan(v) else float(v)
+                v = to_float(base_vals.get(m, np.nan))
+                was_missing = np.isnan(v)
+                default_v = 0.0 if was_missing else float(v)
                 step_v = 0.01 if m in PERCENT_METRICS else 1.0
                 fmt_v = "%.2f" if m in PERCENT_METRICS else "%.0f"
                 with cols[idx % 2]:
-                    updated_vals[m] = st.number_input(m, value=default_v, step=step_v, format=fmt_v)
+                    num_val = st.number_input(m, value=default_v, step=step_v, format=fmt_v)
+                    keep_empty = False
+                    if was_missing:
+                        keep_empty = st.checkbox(f"{m} ফাঁকা (None) রাখুন", value=True, key=f"empty_{m_mob}_{b_mob}_{m}")
+                    updated_vals[m] = None if (keep_empty and num_val == 0.0) else num_val
 
             submitted = st.form_submit_button("💾 এই ব্রাঞ্চের ডেটা সেভ করুন", type="primary", use_container_width=True)
             if submitted:
                 save_df = pd.DataFrame([{
                     "Month": m_mob,
-                    "MonthDate": base_vals.get("MonthDate", datetime(2026, 7, 1)),
+                    "MonthDate": base_vals.get("MonthDate", RANGE_LABEL_TO_DATE.get(m_mob, datetime(2026, 7, 1))),
                     "Branch": b_mob,
                     **updated_vals,
                 }])
@@ -701,6 +799,6 @@ with tab_raw:
     st.download_button(
         label="📥 সম্পূর্ণ ডেটা CSV হিসেবে ডাউনলোড করুন",
         data=df_branch.drop(columns=["MonthDate"]).to_csv(index=False).encode("utf-8-sig"),
-        file_name="khulshi_12m_data.csv",
+        file_name="khulshi_jul26_jul29_data.csv",
         mime="text/csv",
     )

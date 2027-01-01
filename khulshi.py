@@ -18,7 +18,7 @@ import plotly.express as px
 # Page Configuration & Styling
 # ---------------------------------------------------------
 st.set_page_config(
-    page_title="খুলশী রিজিওন | Jan-26–Dec-29 ড্যাশবোর্ড",
+    page_title="খুলশী রিজিওন | ড্যাশবোর্ড",
     page_icon="📊",
     layout="wide",
     initial_sidebar_state="expanded",

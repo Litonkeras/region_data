@@ -1,5 +1,6 @@
 import os
 import json
+import sqlite3
 from datetime import datetime
 import warnings
 warnings.filterwarnings("ignore")
@@ -81,46 +82,14 @@ CUSTOM_CSS = """
 st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 
 # ---------------------------------------------------------
-# Persistent Storage Setup
+# Persistent Storage Setup (Excel backup + SQLite DB)
 # ---------------------------------------------------------
 STORAGE_DIR = "saved_data"
 SAVED_FILE = os.path.join(STORAGE_DIR, "uploaded_report.xlsx")
 META_FILE = os.path.join(STORAGE_DIR, "meta.json")
+DB_FILE = os.path.join(STORAGE_DIR, "khulshi_dashboard.db")
 os.makedirs(STORAGE_DIR, exist_ok=True)
 
-
-def save_uploaded_file(uploaded_file):
-    with open(SAVED_FILE, "wb") as f:
-        f.write(uploaded_file.getbuffer())
-    meta = {
-        "filename": uploaded_file.name,
-        "uploaded_at": datetime.now().strftime("%Y-%m-%d %I:%M:%S %p"),
-        "size_kb": round(len(uploaded_file.getbuffer()) / 1024, 1),
-    }
-    with open(META_FILE, "w", encoding="utf-8") as f:
-        json.dump(meta, f, ensure_ascii=False, indent=2)
-
-
-def delete_saved_file():
-    if os.path.exists(SAVED_FILE):
-        os.remove(SAVED_FILE)
-    if os.path.exists(META_FILE):
-        os.remove(META_FILE)
-
-
-def get_saved_meta():
-    if os.path.exists(SAVED_FILE) and os.path.exists(META_FILE):
-        try:
-            with open(META_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return {"filename": "uploaded_report.xlsx", "uploaded_at": "Unknown", "size_kb": 0}
-    return None
-
-
-# ---------------------------------------------------------
-# Constants & Metric Metadata
-# ---------------------------------------------------------
 PERCENT_METRICS = {"OTR", "PAR"}
 LOWER_IS_BETTER = {"Due", "Total Due", "PAR", "Savings Refund", "Total Expense"}
 
@@ -139,6 +108,64 @@ def to_float(val):
         return float(val)
     except (ValueError, TypeError):
         return np.nan
+
+
+def init_db():
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS branch_records (
+            month_label TEXT NOT NULL,
+            month_date TEXT NOT NULL,
+            branch TEXT NOT NULL,
+            data_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (month_label, branch)
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS targets (
+            metric TEXT PRIMARY KEY,
+            target_val REAL NOT NULL
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS metric_list (
+            idx_order INTEGER PRIMARY KEY,
+            metric TEXT UNIQUE NOT NULL
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+
+def save_uploaded_file(uploaded_file):
+    with open(SAVED_FILE, "wb") as f:
+        f.write(uploaded_file.getbuffer())
+    meta = {
+        "filename": uploaded_file.name,
+        "uploaded_at": datetime.now().strftime("%Y-%m-%d %I:%M:%S %p"),
+        "size_kb": round(len(uploaded_file.getbuffer()) / 1024, 1),
+    }
+    with open(META_FILE, "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=2)
+
+
+def get_saved_meta():
+    if os.path.exists(META_FILE):
+        try:
+            with open(META_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return None
+    return None
+
+
+def delete_all_data():
+    for path in (SAVED_FILE, META_FILE, DB_FILE):
+        if os.path.exists(path):
+            os.remove(path)
+    init_db()
 
 
 def parse_excel_data(filepath):
@@ -203,15 +230,6 @@ def parse_excel_data(filepath):
         if c not in ("Month", "MonthDate", "Branch") and c not in metrics:
             metrics.append(c)
 
-    agg_dict = {m: ("mean" if m in PERCENT_METRICS else "sum") for m in metrics}
-    df_monthly = (
-        df_branch.groupby(["Month", "MonthDate"], sort=False, as_index=False)
-        .agg(agg_dict)
-        .sort_values("MonthDate")
-        .reset_index(drop=True)
-    )
-    ordered_months = df_monthly["Month"].tolist()
-
     targets = {}
     if "মাসিক সারসংক্ষেপ" in wb.sheetnames:
         ws_sum = wb["মাসিক সারসংক্ষেপ"]
@@ -223,7 +241,144 @@ def parse_excel_data(filepath):
                 if not np.isnan(t_val):
                     targets[comp.strip()] = t_val
 
+    return df_branch, metrics, targets
+
+
+def import_excel_to_db(filepath, mode="merge"):
+    """
+    mode='merge'     -> বিদ্যমান ডেটা না মুছে শুধু নতুন/পরিবর্তিত রো যুক্ত বা আপডেট করে
+    mode='fill_only' -> শুধু যেসব ঘর/ব্রাঞ্চ ফাঁকা বা 0 আছে সেখানে ভরায়, ম্যানুয়াল এডিট অক্ষত রাখে
+    mode='replace'   -> আগের সব ডেটা মুছে নতুন Excel এর ডেটা বসায়
+    """
+    df_branch, metrics, targets = parse_excel_data(filepath)
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+
+    if mode == "replace":
+        cur.execute("DELETE FROM branch_records")
+
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    existing_map = {}
+    if mode == "fill_only":
+        for m_lbl, br, d_json in cur.execute("SELECT month_label, branch, data_json FROM branch_records"):
+            existing_map[(m_lbl, br)] = json.loads(d_json)
+
+    for _, row in df_branch.iterrows():
+        m_lbl = str(row["Month"])
+        m_date = pd.to_datetime(row["MonthDate"]).strftime("%Y-%m-%d")
+        br = str(row["Branch"])
+        payload = {}
+        for m in metrics:
+            val = to_float(row.get(m, np.nan))
+            payload[m] = None if np.isnan(val) else val
+
+        if mode == "fill_only" and (m_lbl, br) in existing_map:
+            old_payload = existing_map[(m_lbl, br)]
+            for k, v in payload.items():
+                old_v = old_payload.get(k)
+                if old_v is None or (isinstance(old_v, (int, float)) and old_v == 0 and v not in (None, 0)):
+                    old_payload[k] = v
+            payload = old_payload
+
+        cur.execute("""
+            INSERT INTO branch_records (month_label, month_date, branch, data_json, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(month_label, branch) DO UPDATE SET
+                month_date = excluded.month_date,
+                data_json = excluded.data_json,
+                updated_at = excluded.updated_at
+        """, (m_lbl, m_date, br, json.dumps(payload), now_str))
+
+    for k, v in targets.items():
+        cur.execute("""
+            INSERT INTO targets (metric, target_val) VALUES (?, ?)
+            ON CONFLICT(metric) DO UPDATE SET target_val = excluded.target_val
+        """, (k, float(v)))
+
+    # Metric order preserve
+    existing_metrics = [r[0] for r in cur.execute("SELECT metric FROM metric_list ORDER BY idx_order")]
+    merged_metrics = existing_metrics + [m for m in metrics if m not in existing_metrics]
+    cur.execute("DELETE FROM metric_list")
+    for idx, m in enumerate(merged_metrics):
+        cur.execute("INSERT INTO metric_list (idx_order, metric) VALUES (?, ?)", (idx, m))
+
+    conn.commit()
+    conn.close()
+
+
+def has_db_data():
+    conn = sqlite3.connect(DB_FILE)
+    cnt = conn.execute("SELECT COUNT(*) FROM branch_records").fetchone()[0]
+    conn.close()
+    return cnt > 0
+
+
+def load_from_db():
+    conn = sqlite3.connect(DB_FILE)
+    rows = conn.execute(
+        "SELECT month_label, month_date, branch, data_json FROM branch_records"
+    ).fetchall()
+    metrics = [r[0] for r in conn.execute("SELECT metric FROM metric_list ORDER BY idx_order").fetchall()]
+    targets = dict(conn.execute("SELECT metric, target_val FROM targets").fetchall())
+    conn.close()
+
+    if not rows:
+        return pd.DataFrame(), pd.DataFrame(), [], [], {}
+
+    records = []
+    for m_lbl, m_date, br, d_json in rows:
+        rec = {
+            "Month": m_lbl,
+            "MonthDate": pd.to_datetime(m_date),
+            "Branch": br,
+        }
+        payload = json.loads(d_json)
+        rec.update(payload)
+        records.append(rec)
+
+    df_branch = pd.DataFrame(records)
+    if not metrics:
+        metrics = [m for m in METRIC_ORDER if m in df_branch.columns]
+
+    agg_dict = {m: ("mean" if m in PERCENT_METRICS else "sum") for m in metrics if m in df_branch.columns}
+    df_monthly = (
+        df_branch.groupby(["Month", "MonthDate"], as_index=False)
+        .agg(agg_dict)
+        .sort_values("MonthDate")
+        .reset_index(drop=True)
+    )
+    df_branch = df_branch.sort_values(["MonthDate", "Branch"]).reset_index(drop=True)
+    ordered_months = df_monthly["Month"].tolist()
     return df_branch, df_monthly, ordered_months, metrics, targets
+
+
+def upsert_branch_rows(df_rows, metrics):
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.cursor()
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    for _, row in df_rows.iterrows():
+        m_lbl = str(row["Month"]).strip()
+        br = str(row["Branch"]).strip()
+        if not m_lbl or not br:
+            continue
+        m_date = pd.to_datetime(row["MonthDate"]).strftime("%Y-%m-%d") if "MonthDate" in row and pd.notna(row["MonthDate"]) else "2026-07-01"
+        payload = {}
+        for m in metrics:
+            val = to_float(row.get(m, np.nan))
+            payload[m] = None if np.isnan(val) else val
+
+        cur.execute("""
+            INSERT INTO branch_records (month_label, month_date, branch, data_json, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(month_label, branch) DO UPDATE SET
+                month_date = excluded.month_date,
+                data_json = excluded.data_json,
+                updated_at = excluded.updated_at
+        """, (m_lbl, m_date, br, json.dumps(payload), now_str))
+
+    conn.commit()
+    conn.close()
 
 
 def fmt_num(val, metric_name=""):
@@ -258,34 +413,52 @@ def style_comparison_df(df):
     )
 
 
+init_db()
+
 # ---------------------------------------------------------
-# Sidebar: Persistent Upload & Controls
+# Sidebar: Persistent Upload & Safe Merge Controls
 # ---------------------------------------------------------
 with st.sidebar:
-    st.markdown("### 📂 ফাইল ম্যানেজমেন্ট")
+    st.markdown("### 📂 ফাইল ও ডেটা ম্যানেজমেন্ট")
     meta = get_saved_meta()
 
     if meta:
-        st.success(f"**সেভ করা ফাইল:** {meta['filename']}")
-        st.caption(f"আপলোডের সময়: {meta['uploaded_at']} ({meta['size_kb']} KB)")
-        st.info("এই ফাইলটি স্থায়ীভাবে সেভ করা আছে। আপনি ওয়েবসাইট থেকে বের হয়ে আবার ঢুকলেও ডাটা থাকবে।")
+        st.success(f"**সর্বশেষ ফাইল:** {meta['filename']}")
+        st.caption(f"আপলোড: {meta['uploaded_at']} ({meta['size_kb']} KB)")
 
-        if st.button("🗑️ সেভ করা ফাইল ডিলিট করুন", type="secondary", use_container_width=True):
-            delete_saved_file()
-            st.rerun()
-        st.markdown("---")
-        uploaded_new = st.file_uploader("নতুন Excel ফাইল দিয়ে আপডেট করুন", type=["xlsx", "xls"])
-        if uploaded_new is not None:
-            save_uploaded_file(uploaded_new)
-            st.success("নতুন ফাইল সফলভাবে সেভ হয়েছে!")
-            st.rerun()
-    else:
-        st.warning("এখনো কোনো Excel ফাইল আপলোড করা হয়নি।")
-        uploaded = st.file_uploader("Excel ফাইল আপলোড করুন (.xlsx)", type=["xlsx", "xls"])
-        if uploaded is not None:
-            save_uploaded_file(uploaded)
-            st.success("ফাইল সফলভাবে সেভ হয়েছে!")
-            st.rerun()
+    import_mode = st.radio(
+        "নতুন Excel আপলোড করলে কী হবে?",
+        options=["merge", "fill_only", "replace"],
+        format_func=lambda x: {
+            "merge": "Safe Merge (আগের ডেটা রেখে আপডেট)",
+            "fill_only": "Fill Missing Only (ম্যানুয়াল এডিট অক্ষত)",
+            "replace": "Replace All (সব মুছে নতুন ডেটা)",
+        }[x],
+        index=0,
+    )
+
+    uploaded_file = st.file_uploader(
+        "Excel ফাইল আপলোড বা আপডেট করুন (.xlsx)",
+        type=["xlsx", "xls"],
+        key="excel_uploader",
+    )
+    if uploaded_file is not None:
+        file_sig = f"{uploaded_file.name}_{uploaded_file.size}_{import_mode}"
+        if st.session_state.get("last_imported_sig") != file_sig:
+            save_uploaded_file(uploaded_file)
+            try:
+                import_excel_to_db(SAVED_FILE, mode=import_mode)
+                st.session_state["last_imported_sig"] = file_sig
+                st.success("ডেটাবেসে সফলভাবে সংরক্ষিত হয়েছে!")
+                st.rerun()
+            except Exception as e:
+                st.error(f"ইমপোর্ট সমস্যা: {e}")
+
+    st.markdown("---")
+    if st.button("🗑️ সব ডেটা মুছে ফেলুন", type="secondary", use_container_width=True):
+        delete_all_data()
+        st.session_state.pop("last_imported_sig", None)
+        st.rerun()
 
 # ---------------------------------------------------------
 # Main Header
@@ -294,28 +467,24 @@ st.markdown(
     """
     <div class="main-header">
         <h1>📊 খুলশী রিজিওন | ১২ মাসের পারফরম্যান্স ড্যাশবোর্ড</h1>
-        <p>মাসিক ও ব্রাঞ্চ-ভিত্তিক বিশ্লেষণ এবং যেকোনো ২টি মাসের তুলনামূলক পার্থক্য (FY 2026–27)</p>
+        <p>মাসিক ও ব্রাঞ্চ-ভিত্তিক বিশ্লেষণ, নিরাপদ ডেটাবেস সংরক্ষণ ও এডিট সুবিধা (FY 2026–27)</p>
     </div>
     """,
     unsafe_allow_html=True,
 )
 
-if not os.path.exists(SAVED_FILE):
+if not has_db_data():
     st.markdown(
         """
         ### শুরু করার নিয়ম:
         1. বাম পাশের সাইডবার থেকে আপনার **`00 Khulshi Region July26-June27_Report_Dashboard.xlsx`** ফাইলটি আপলোড করুন।
-        2. একবার আপলোড করলে ফাইলটি স্থায়ীভাবে সেভ হয়ে থাকবে।
-        3. ডাটা মুছে ফেলতে চাইলে **"🗑️ সেভ করা ফাইল ডিলিট করুন"** বাটনে ক্লিক করুন।
+        2. ডেটা **SQLite ডেটাবেসে** সংরক্ষিত থাকবে; পরের বার নতুন ফাইল আপলোড করলে **Safe Merge** মোড আপনার আগের এডিটগুলো সুরক্ষিত রাখবে।
+        3. **ডাটা টেবিল** ট্যাব থেকে কিবোর্ড (টেবিল এডিট) বা মোবাইল (ফর্ম এডিট) দিয়ে সরাসরি ডেটা পরিবর্তন করতে পারবেন।
         """
     )
     st.stop()
 
-try:
-    df_branch, df_monthly, ordered_months, metrics, targets = parse_excel_data(SAVED_FILE)
-except Exception as e:
-    st.error(f"ফাইল পড়তে সমস্যা হয়েছে: {e}")
-    st.stop()
+df_branch, df_monthly, ordered_months, metrics, targets = load_from_db()
 
 active_months = df_monthly.loc[df_monthly["Outstanding"].fillna(0) > 0, "Month"].tolist() or ordered_months
 default_latest = active_months[-1]
@@ -335,7 +504,7 @@ tab_overview, tab_compare, tab_trends, tab_branch, tab_raw = st.tabs([
     "⚖️ ২টি মাসের তুলনা",
     "📈 ১২ মাসের ট্রেন্ড",
     "🏢 ব্রাঞ্চ বিশ্লেষণ",
-    "📋 ডাটা টেবিল",
+    "📋 ডাটা টেবিল ও এডিট",
 ])
 
 with tab_overview:
@@ -467,7 +636,71 @@ with tab_branch:
     st.dataframe(df_b_sel[["Branch"] + metrics], use_container_width=True, hide_index=True)
 
 with tab_raw:
-    st.subheader("সম্পূর্ণ ডাটা টেবিল (ডাটা ইনপুট)")
-    filter_br_raw = st.multiselect("ব্রাঞ্চ ফিল্টার", options=all_branches, default=all_branches)
-    df_raw_view = df_branch[df_branch["Branch"].isin(filter_br_raw)].drop(columns=["MonthDate"])
-    st.dataframe(df_raw_view, use_container_width=True, hide_index=True)
+    st.subheader("সম্পূর্ণ ডেটা টেবিল ও এডিট (কিবোর্ড ও মোবাইল)")
+    edit_mode = st.radio(
+        "এডিট মোড বেছে নিন:",
+        ["keyboard", "mobile"],
+        format_func=lambda x: "⌨️ কিবোর্ড (টেবিল এডিটর)" if x == "keyboard" else "📱 মোবাইল (ফর্ম এডিটর)",
+        horizontal=True,
+    )
+
+    if edit_mode == "keyboard":
+        c_m, c_b = st.columns(2)
+        edit_month = c_m.selectbox("মাস নির্বাচন করুন", options=ordered_months, index=ordered_months.index(selected_month_kpi), key="edit_m_sel")
+        filter_br_raw = c_b.multiselect("ব্রাঞ্চ ফিল্টার", options=all_branches, default=all_branches, key="edit_br_multi")
+
+        df_edit_src = df_branch[
+            (df_branch["Month"] == edit_month) & (df_branch["Branch"].isin(filter_br_raw))
+        ][["Month", "MonthDate", "Branch"] + metrics].copy()
+
+        edited_df = st.data_editor(
+            df_edit_src,
+            num_rows="dynamic",
+            use_container_width=True,
+            hide_index=True,
+            disabled=["Month", "MonthDate"],
+            key=f"editor_{edit_month}",
+        )
+
+        if st.button("💾 টেবিলের পরিবর্তন ডেটাবেসে সেভ করুন", type="primary", use_container_width=True):
+            upsert_branch_rows(edited_df, metrics)
+            st.success(f"{edit_month} মাসের ডেটা সংরক্ষিত হয়েছে!")
+            st.rerun()
+    else:
+        c_m, c_b = st.columns(2)
+        m_mob = c_m.selectbox("মাস", options=ordered_months, index=ordered_months.index(selected_month_kpi), key="mob_m")
+        b_mob = c_b.selectbox("ব্রাঞ্চ", options=all_branches, key="mob_b")
+
+        cur_row = df_branch[(df_branch["Month"] == m_mob) & (df_branch["Branch"] == b_mob)]
+        base_vals = cur_row.iloc[0].to_dict() if not cur_row.empty else {"Month": m_mob, "MonthDate": datetime(2026, 7, 1), "Branch": b_mob}
+
+        with st.form(key=f"mob_form_{m_mob}_{b_mob}"):
+            updated_vals = {}
+            cols = st.columns(2)
+            for idx, m in enumerate(metrics):
+                v = to_float(base_vals.get(m, 0.0))
+                default_v = 0.0 if np.isnan(v) else float(v)
+                step_v = 0.01 if m in PERCENT_METRICS else 1.0
+                fmt_v = "%.2f" if m in PERCENT_METRICS else "%.0f"
+                with cols[idx % 2]:
+                    updated_vals[m] = st.number_input(m, value=default_v, step=step_v, format=fmt_v)
+
+            submitted = st.form_submit_button("💾 এই ব্রাঞ্চের ডেটা সেভ করুন", type="primary", use_container_width=True)
+            if submitted:
+                save_df = pd.DataFrame([{
+                    "Month": m_mob,
+                    "MonthDate": base_vals.get("MonthDate", datetime(2026, 7, 1)),
+                    "Branch": b_mob,
+                    **updated_vals,
+                }])
+                upsert_branch_rows(save_df, metrics)
+                st.success(f"{m_mob} — {b_mob} আপডেট হয়েছে!")
+                st.rerun()
+
+    st.markdown("---")
+    st.download_button(
+        label="📥 সম্পূর্ণ ডেটা CSV হিসেবে ডাউনলোড করুন",
+        data=df_branch.drop(columns=["MonthDate"]).to_csv(index=False).encode("utf-8-sig"),
+        file_name="khulshi_12m_data.csv",
+        mime="text/csv",
+    )
